@@ -69,6 +69,9 @@ def build_app() -> Path:
     exe = DIST / APP_NAME / f"{APP_NAME}.exe"
     if not exe.is_file():
         sys.exit(f"Build failed: {exe} not found")
+    # start-up helpers for monitoring PCs (Task Scheduler at sign-in), installed next to the program
+    for f in ("Start_HydraParse.bat", "Register_HydraParse_Task.ps1"):
+        shutil.copy2(HERE / f, DIST / APP_NAME / f)
     return exe
 
 

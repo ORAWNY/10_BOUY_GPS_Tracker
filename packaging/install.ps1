@@ -43,8 +43,12 @@ try {
     Make-Link (Join-Path $programs "$name.lnk")
     Make-Link (Join-Path $desktop "$name.lnk")
     $auto = Join-Path $startup "$name.lnk"
-    if ((Ask "Start $name automatically when you sign in to Windows?`n`n(Recommended for a PC that does the monitoring.)") -eq 'Yes') {
-        Make-Link $auto
+    $bat  = Join-Path $target "Start_HydraParse.bat"
+    if ((Ask "Start $name automatically when you sign in to Windows?`n`n(Recommended for a PC that does the monitoring. Starts Outlook first, never a second copy. For automatic reboots you can use Task Scheduler instead: see Register_HydraParse_Task.ps1 in the program folder.)") -eq 'Yes') {
+        if (Test-Path $bat) {
+            $l = $sh.CreateShortcut($auto); $l.TargetPath = $bat; $l.WorkingDirectory = $target
+            $l.IconLocation = "$exe,0"; $l.WindowStyle = 7; $l.Description = "Start $name (Outlook first)"; $l.Save()
+        } else { Make-Link $auto }
     } elseif (Test-Path $auto) { Remove-Item -Force $auto }
 
     # Apps & features entry (uninstall)

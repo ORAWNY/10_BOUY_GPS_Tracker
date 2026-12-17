@@ -12,6 +12,16 @@ Major release: groups, availability, sharing, TXT export monitoring, long-runnin
 installer (details below, dated entries 2026-12-11 to 2026-12-16), plus a code tidy-up. The parser state DB
 gains a `seen` column (old state DBs are migrated automatically on first run).
 
+### Added (2026-12-17) — Unattended start on monitoring PCs
+- `Start_HydraParse.bat` (installed next to HydraParse.exe): waits after sign-in, starts classic Outlook
+  minimised if needed, then HydraParse (optional fixed project), never a second copy; log in
+  `%LOCALAPPDATA%\HydraParse\startup.log`; `DRYRUN=1` to test. Finds the program next to itself, the
+  source repo (development PC) or the default install folder.
+- `Register_HydraParse_Task.ps1`: creates the Task Scheduler entry (at sign-in, interactive, one instance).
+- The installer's "start at sign-in" shortcut now runs the batch file (Outlook first, no duplicates).
+- `packaging/README.md`: step-by-step setup of a monitoring PC (Outlook, install, project bundle,
+  Task Scheduler, automatic sign-in for unattended reboots, upgrades).
+
 ### Fixed (2026-12-17) — Availability ignores stray early readings
 - A tiny cluster of readings at the very start that is cut off from the rest by 30+ days (at most 1 % of the
   readings, minimum 3) is no longer counted as the start of the deployment (`availability.deployment_start`).
