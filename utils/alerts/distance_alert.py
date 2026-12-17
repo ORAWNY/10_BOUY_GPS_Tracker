@@ -1,6 +1,6 @@
 # utils/alerts/distance_alert.py
 from __future__ import annotations
-from typing import Dict, Any, Optional, Tuple, List
+from typing import Optional, Tuple, List
 import pandas as pd
 
 from PyQt6.QtWidgets import (
@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt
 
 from utils.alerts import REGISTRY, register, AlertSpec, AlertHandler, EvalResult, Status, Host
-from utils.geo_utils import haversine_m, clean_lat_series as _clean_lat, clean_lon_series as _clean_lon
+from utils.geo_utils import haversine_m, clean_latlon
 
 
 def _safe_series(df: pd.DataFrame, col: str) -> pd.Series:
@@ -31,8 +31,7 @@ def _mean_latlon(
     if df is None or df.empty or lat_col not in df.columns or lon_col not in df.columns:
         return None
 
-    lat = _clean_lat(df[lat_col])
-    lon = _clean_lon(df[lon_col])
+    lat, lon = clean_latlon(df[lat_col], df[lon_col])
 
     if not tcol or tcol not in df.columns:
         pairs = pd.concat([lat, lon], axis=1).dropna()
@@ -331,7 +330,7 @@ class _DistanceViewerDialog(QDialog):
 
     # ---------- helpers ----------
     def _pick_time_col(self, df: pd.DataFrame) -> Optional[str]:
-        for c in ["__dt_iso", "timestamp", "time", "datetime", "date", "DateTime", "received_time"]:
+        for c in ["__dt_iso", "received_time", "timestamp", "time", "datetime", "date", "DateTime"]:
             if c in df.columns:
                 return c
         for c in df.columns:
@@ -617,8 +616,7 @@ class DistanceHandler(AlertHandler):
         if lat_col not in df.columns or lon_col not in df.columns:
             return {"status": Status.OFF, "observed": 0.0, "summary": "pick lat/lon columns"}
 
-        lat = _clean_lat(_safe_series(df, lat_col))
-        lon = _clean_lon(_safe_series(df, lon_col))
+        lat, lon = clean_latlon(_safe_series(df, lat_col), _safe_series(df, lon_col))
         latlon = pd.concat([lat, lon], axis=1, keys=["Lat", "Lon"]).dropna()
         if latlon.empty:
             return {"status": Status.OFF, "observed": 0.0, "summary": "no valid Lat/Lon"}

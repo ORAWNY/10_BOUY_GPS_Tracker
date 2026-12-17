@@ -1,9 +1,11 @@
 from __future__ import annotations
-from typing import Dict, Any, List, Tuple, Optional
+from typing import List, Tuple, Optional
 import os
 import sqlite3
 import re
 import pandas as pd
+
+from utils.constants import is_project_table
 import matplotlib.dates as mdates
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas, NavigationToolbar2QT
@@ -58,7 +60,7 @@ def _list_db_tables(db_path: str, exclude: str) -> List[str]:
                 "SELECT name FROM sqlite_master WHERE type='table' "
                 "AND name NOT LIKE 'sqlite_%' ORDER BY name"
             ).fetchall()
-            return [r[0] for r in rows if r[0] != exclude]
+            return [r[0] for r in rows if r[0] != exclude and is_project_table(r[0])]
     except Exception:
         return []
 
@@ -261,6 +263,7 @@ class StaleViewDialog(QDialog):
         self.range_combo = QComboBox()
         self.range_combo.addItems(["6 h", "12 h", "24 h", "3 d", "7 d", "30 d", "All"])
         self.range_combo.setCurrentText("24 h")
+        self.range_combo.currentTextChanged.connect(lambda _t: self._rebuild())
 
         self.refresh_btn = QToolButton()
         self.refresh_btn.setText("⟳ Refresh")
@@ -451,7 +454,18 @@ class StaleViewDialog(QDialog):
             col = _STATUS_COLOR.get(str(statuses[-1]), "#2563eb")
             self.ax.plot(xs[-1], ys[-1], "o", color=col, markersize=5, zorder=4)
 
-        # ── Axes styling ─────────────────────────────────────────────────────
+        # ── Axes limits & styling ────────────────────────────────────────────
+        # Explicit x-limits (see threshold viewer): ax.clear() + axhspan would otherwise
+        # keep the previous, wider x-range. Window is anchored on the last datapoint,
+        # extended to "now" when the now→last row is shown.
+        x_hi = d["t_end"].max()
+        real = d.loc[d["note"] != "now→last", "t_end"]
+        anchor = real.max() if not real.empty else x_hi
+        td = self._window_td()
+        x_lo = (anchor - td) if td is not None else (real.min() if not real.empty else x_hi)
+        if x_lo == x_hi:
+            x_lo, x_hi = x_lo - pd.Timedelta(minutes=30), x_hi + pd.Timedelta(minutes=30)
+        self.ax.set_xlim(x_lo, x_hi)
         self.ax.set_ylim(0, y_hi)
         for sp in ["top", "right"]:
             self.ax.spines[sp].set_visible(False)

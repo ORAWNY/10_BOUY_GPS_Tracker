@@ -1,7 +1,7 @@
 # utils/alerts/__init__.py
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Dict, Any, Callable, List, Optional, Protocol, TypedDict
+from typing import Dict, Any, List, Protocol, TypedDict
 import uuid
 import enum
 
@@ -63,9 +63,6 @@ class Host(Protocol):
     df: Any                        # pandas.DataFrame
     datetime_col: str
     table_name: str
-    def update_map(self) -> None: ...
-    @property
-    def latlong_widget(self) -> Any: ...
 
 # -------- Handler Protocol --------
 class AlertHandler(Protocol):

@@ -1,4 +1,3 @@
-import os
 from dataclasses import dataclass
 from typing import Optional, List, Dict, Any
 
@@ -121,6 +120,9 @@ class LocalGISViewer(QWidget):
         # NEW: keep the frame square + equal X/Y ground scale
         self.force_square = True
 
+        # Optional fixed centre for the rings (watch circle); None = mean of the first 5 points
+        self.center_override = None
+
         self.layers: List[Layer] = []
 
         # --- Figure & Canvas (tight margins to avoid white frame) ---
@@ -181,6 +183,11 @@ class LocalGISViewer(QWidget):
 
         # initial draw
         self._rebuild_default_layers()
+        self._schedule_redraw()
+
+    def set_center(self, lat: float | None, lon: float | None):
+        """Draw the rings around this point instead of the first-five-points 'Deployed' mean."""
+        self.center_override = None if lat is None or lon is None else (float(lat), float(lon))
         self._schedule_redraw()
 
     def set_status_radii(self, green_m: float | None, amber_m: float, red_m: float):
@@ -367,6 +374,8 @@ class LocalGISViewer(QWidget):
         first_five = df.loc[order[:5]]
         dep_lat = float(first_five["Lat"].mean())
         dep_lon = float(first_five["Lon"].mean())
+        if self.center_override is not None:
+            dep_lat, dep_lon = self.center_override
         cen_lat = float(window["Lat"].mean())
         cen_lon = float(window["Lon"].mean())
         last_lat = float(df.loc[last_idx, "Lat"])
@@ -511,7 +520,8 @@ class LocalGISViewer(QWidget):
                 self.ax.scatter([cen_lon], [cen_lat], color="cyan", marker="o", s=50,
                                 transform=ccrs.PlateCarree(), zorder=7, label="Centroid")
             self.ax.scatter([dep_lon], [dep_lat], color="green", marker="X", s=60,
-                            transform=ccrs.PlateCarree(), zorder=7, label="Deployed")
+                            transform=ccrs.PlateCarree(), zorder=7,
+                            label=("Watch circle centre" if self.center_override is not None else "Deployed"))
             self.ax.plot([dep_lon, last_lon], [dep_lat, last_lat], color="gold",
                          linewidth=2, transform=ccrs.PlateCarree(), zorder=6)
             if self.show_radii:
@@ -676,6 +686,11 @@ class LocalGISViewer(QWidget):
         if refs:
             xs.extend([refs["dep_lon"], refs["cen_lon"], refs["last_lon"]])
             ys.extend([refs["dep_lat"], refs["cen_lat"], refs["last_lat"]])
+            # watch circle: keep the outer ring in view
+            r_out = max(float(self.radius_amber or 0), float(self.radius_red or 0))
+            if self.center_override is not None and self.show_radii and r_out > 0:
+                cx, cy = self._geodesic_circle_lonlat(refs["dep_lon"], refs["dep_lat"], r_out, n=72)
+                xs.extend(np.asarray(cx).tolist()); ys.extend(np.asarray(cy).tolist())
 
         if xs and ys:
             minx, maxx = float(np.nanmin(xs)), float(np.nanmax(xs))
@@ -693,6 +708,10 @@ class LocalGISViewer(QWidget):
             self._limit_guard = True
             try:
                 self.ax.set_extent([x0, x1, y0, y1], crs=ccrs.PlateCarree())
+                # equal GROUND scale: a degree of longitude is cos(lat) shorter than a degree of latitude,
+                # so circles in metres stay round (PlateCarree alone draws them as ovals away from the equator)
+                coslat = float(np.cos(np.radians(0.5 * (y0 + y1)))) or 1e-6
+                self.ax.set_aspect(1.0 / coslat, adjustable="box")
             finally:
                 self._limit_guard = False
 

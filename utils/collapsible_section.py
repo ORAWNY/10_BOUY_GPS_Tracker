@@ -6,6 +6,31 @@ from PyQt6.QtWidgets import (
 )
 
 
+class ElidedLabel(QLabel):
+    """Plain-text label that shortens itself with '…' instead of forcing its parent wider."""
+
+    def __init__(self, text: str = "", parent=None, mode=Qt.TextElideMode.ElideRight):
+        super().__init__(parent)
+        self._full = text
+        self._mode = mode
+        self.setMinimumWidth(30)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setText(text)
+
+    def setText(self, text: str):
+        self._full = text or ""
+        self.setToolTip(self._full)
+        self._elide()
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._elide()
+
+    def _elide(self):
+        w = max(10, self.width())
+        super().setText(self.fontMetrics().elidedText(self._full, self._mode, w))
+
+
 class CollapsibleSection(QWidget):
     """
     A titled panel with a ▼/▶ arrow that shows or hides its body.
@@ -48,7 +73,7 @@ class CollapsibleSection(QWidget):
         )
         self._hdr_lay.addWidget(self._arrow)
 
-        self._title_lbl = QLabel(title)
+        self._title_lbl = ElidedLabel(title)
         self._title_lbl.setStyleSheet(
             "font-weight: 600; font-size: 12px; background: transparent; border: none;"
         )
@@ -95,10 +120,3 @@ class CollapsibleSection(QWidget):
         self._body.setVisible(not self._collapsed)
         self._arrow.setText("▶" if self._collapsed else "▼")
 
-    def set_collapsed(self, collapsed: bool):
-        if collapsed != self._collapsed:
-            self.toggle()
-
-    @property
-    def is_collapsed(self) -> bool:
-        return self._collapsed

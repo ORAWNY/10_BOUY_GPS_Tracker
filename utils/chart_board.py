@@ -125,6 +125,7 @@ class ChartCardWidget(QFrame):
         self._menu_btn = QToolButton(self._hdr)
         self._menu_btn.setText("\u22ef")
         self._menu_btn.setFixedSize(26, 26)
+        self._menu_btn.setProperty("ghost", True)
         self._menu_btn.setStyleSheet(
             "QToolButton { border: none; background: transparent; font-size: 16px;"
             "  border-radius: 5px; }"
@@ -489,6 +490,7 @@ class ChartBoard(QWidget):
     @staticmethod
     def _mk_ghost_btn(text: str, tip: str = "") -> QPushButton:
         b = QPushButton(text)
+        b.setProperty("ghost", True)
         b.setFixedHeight(26)
         b.setToolTip(tip)
         b.setStyleSheet(
@@ -510,6 +512,23 @@ class ChartBoard(QWidget):
 
     def add_panel(self, direction: str):
         self._on_add()
+
+    def has_charts(self) -> bool:
+        return any(r.items for r in self.rows)
+
+    def chart_kinds(self) -> List[str]:
+        return [it.spec.chart_kind for r in self.rows for it in r.items]
+
+    def add_specs_row(self, specs: List[ChartSpec]) -> None:
+        """Append a new row holding *specs* (used by Auto-build charts)."""
+        specs = [s for s in specs if s is not None]
+        if not specs:
+            return
+        row = self._add_row()
+        for spec in specs:
+            self._attach(row, spec)
+        self._update_empty()
+        self.changed.emit()
 
     def move_focused(self, direction: str):
         pass

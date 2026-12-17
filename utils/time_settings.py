@@ -1,9 +1,9 @@
 # utils/time_settings.py
 from __future__ import annotations
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from typing import Optional
 import pandas as pd
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 # ---- global config ----
@@ -32,13 +32,6 @@ def local_zone() -> ZoneInfo:
     except Exception:
         return ZoneInfo("Europe/Dublin")
 
-def now_local_naive() -> datetime:
-    # UI code expects naive local timestamps for display/filtering
-    return datetime.now(local_zone()).replace(tzinfo=None)
-
-def now_utc() -> datetime:
-    return datetime.now(timezone.utc)
-
 def offset_label() -> str:
     z = local_zone()
     off = datetime.now(z).utcoffset() or timedelta(0)
@@ -52,15 +45,41 @@ def offset_label() -> str:
 
 # ---- parsing helpers ----
 # utils/time_settings.py
-def parse_series_to_local_naive(s: pd.Series) -> pd.Series:
-    tz = local_zone()
+def _parse_mixed(s: pd.Series) -> pd.Series:
     try:
-        dt = pd.to_datetime(
-            s, errors="coerce", utc=False, dayfirst=_cfg.dayfirst, format="mixed"
-        )
+        return pd.to_datetime(s, errors="coerce", utc=False, dayfirst=_cfg.dayfirst, format="mixed")
     except TypeError:
         # pandas < 2.0 doesn't support format="mixed"
-        dt = pd.to_datetime(s, errors="coerce", utc=False, dayfirst=_cfg.dayfirst)
+        return pd.to_datetime(s, errors="coerce", utc=False, dayfirst=_cfg.dayfirst)
+
+
+def parse_series_to_local_naive(s: pd.Series) -> pd.Series:
+    """Parse to tz-naive local datetimes.
+
+    Fast path: the parser stores ``received_time`` as ISO text (YYYY-MM-DD HH:MM:SS), which
+    is parsed vectorised in one call. Only values that are not ISO fall back to the slow
+    per-value "mixed" parse (dd/mm/yyyy etc.), so ``dayfirst`` can never swap the day and
+    month of an ISO date.
+    """
+    tz = local_zone()
+    s = pd.Series(s)
+    dt = None
+    if s.dtype == object or pd.api.types.is_string_dtype(s):
+        try:
+            iso = pd.to_datetime(s, errors="coerce", format="ISO8601")
+            todo = iso.isna() & s.notna() & (s.astype(str).str.strip() != "")
+            if not todo.any():
+                dt = iso
+            elif getattr(iso.dt, "tz", None) is None and todo.sum() < len(s):
+                rest = _parse_mixed(s[todo])
+                if getattr(rest.dt, "tz", None) is None:
+                    iso = iso.copy()
+                    iso[todo] = rest
+                    dt = iso
+        except (ValueError, TypeError):
+            dt = None
+    if dt is None:
+        dt = _parse_mixed(s)
 
     # If dtype is tz-aware, convert whole series to local and drop tzinfo.
     try:

@@ -1,6 +1,6 @@
 # BuoyTools — Metocean Buoy & GPS Tracker
 
-**Version 1.2** | Windows Desktop Application | Python / PyQt6
+**Version 2.0** | Windows Desktop Application | Python / PyQt6
 
 BuoyTools is a desktop monitoring application for real-time metocean buoy and GPS tracker data. It ingests sensor transmissions into a local SQLite database, visualises time-series and geographic data, and raises configurable threshold, staleness, distance, and missing-data alerts — with email notifications sent via Outlook.
 
@@ -305,7 +305,6 @@ Theme and accent are changed from **Settings → Appearance** in the application
 │   ├── Web_hook_API/             # Webhook ingestion endpoint
 │   ├── summary_page.py           # Summary dashboard widget
 │   ├── chart_board.py            # Drag-and-drop chart dashboard
-│   ├── chart_builder.py          # Chart card manager
 │   ├── local_gis_viewer.py       # Cartopy-based GIS map viewer
 │   ├── settings_dialog.py        # Application settings dialog
 │   ├── constants.py              # Shared constants and column detection

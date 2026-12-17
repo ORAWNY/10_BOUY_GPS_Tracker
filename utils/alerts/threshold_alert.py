@@ -1,7 +1,7 @@
 # utils/alerts/threshold_alert.py
 from __future__ import annotations
 import re
-from typing import Optional, Tuple
+from typing import Optional
 
 import pandas as pd
 import matplotlib.dates as mdates
@@ -165,6 +165,7 @@ class _ThresholdViewer(QDialog):
         self.range_combo = QComboBox()
         self.range_combo.addItems(["6 h", "12 h", "24 h", "3 d", "7 d", "30 d", "All"])
         self.range_combo.setCurrentText("24 h")
+        self.range_combo.currentTextChanged.connect(lambda _t: self._rebuild())
         self.refresh_btn = QToolButton(); self.refresh_btn.setText("⟳ Refresh")
         self.refresh_btn.clicked.connect(self._rebuild)
 
@@ -375,6 +376,15 @@ class _ThresholdViewer(QDialog):
                      zorder=3, solid_capstyle="round", solid_joinstyle="round")
 
         # ── Axes limits & styling ────────────────────────────────────────────
+        # Explicit x-limits: ax.clear() keeps the previous x data-limits until the next
+        # x update, and axhspan (y-only) consumes that reset, so autoscale would keep
+        # the old (wider) range. Show the full selected window instead.
+        x_hi = d[tcol].max()
+        td = self._window_td()
+        x_lo = (x_hi - td) if td is not None else d[tcol].min()
+        if x_lo == x_hi:
+            x_lo, x_hi = x_lo - pd.Timedelta(minutes=30), x_hi + pd.Timedelta(minutes=30)
+        self.ax.set_xlim(x_lo, x_hi)
         self.ax.set_ylim(y_lo, y_hi)
         for sp in ["top", "right"]:
             self.ax.spines[sp].set_visible(False)

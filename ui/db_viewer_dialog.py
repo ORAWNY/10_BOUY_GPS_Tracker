@@ -2,13 +2,12 @@
 from __future__ import annotations
 import sqlite3, re
 from typing import List, Tuple, Dict, Any
-from datetime import datetime as _pydt
 
-from PyQt6.QtCore import Qt, QDateTime
+from PyQt6.QtCore import QDateTime
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QComboBox, QTableWidget, QTableWidgetItem, QMessageBox, QSpinBox,
-    QCheckBox, QFileDialog, QScrollArea, QWidget, QFormLayout, QDateTimeEdit, QLineEdit, QCalendarWidget
+    QCheckBox, QFileDialog, QScrollArea, QWidget, QFormLayout, QDateTimeEdit, QCalendarWidget
 )
 from PyQt6.QtGui import QTextCharFormat, QColor
 

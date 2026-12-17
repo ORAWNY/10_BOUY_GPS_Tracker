@@ -6,10 +6,9 @@ import pandas as pd
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 
-from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QFormLayout, QDialog, QHBoxLayout,
-    QLabel, QComboBox, QCheckBox, QDoubleSpinBox, QLineEdit, QPushButton
+    QComboBox, QCheckBox, QDoubleSpinBox, QLineEdit, QPushButton
 )
 
 # Import from package so @register updates the shared REGISTRY

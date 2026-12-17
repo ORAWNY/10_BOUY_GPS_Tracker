@@ -28,23 +28,6 @@ def _strip_quotes(s: str) -> str:
     return s
 
 
-def find_encoded_payload_line(body: str) -> Optional[str]:
-    """
-    Prefer a 'Data: <blob>' line if present; else fall back to the last non-empty line.
-    Returns the raw candidate string (not yet decoded).
-    """
-    if not body:
-        return None
-    m = _DATA_LINE_RE.search(body)
-    if m:
-        return _strip_quotes(m.group(1))
-    for line in reversed(body.splitlines()):
-        line = _strip_quotes(line.strip())
-        if line:
-            return line
-    return None
-
-
 def find_encoded_payload_candidates(body: str) -> List[str]:
     """
     Return candidate encoded payload strings in order of preference.

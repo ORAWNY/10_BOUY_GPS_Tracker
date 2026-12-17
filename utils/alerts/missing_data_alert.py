@@ -23,18 +23,13 @@ from utils.time_settings import local_zone, parse_series_to_local_naive
 def _pick_time_col(df: pd.DataFrame, dt_name: Optional[str]) -> Optional[str]:
     if dt_name and dt_name in df.columns:
         return dt_name
-    for c in ["__dt_iso", "timestamp", "received_time", "datetime", "time", "date", "DateTime"]:
+    for c in ["__dt_iso", "received_time", "timestamp", "datetime", "time", "date", "DateTime"]:
         if c in df.columns:
             return c
     for c in df.columns:
         if pd.api.types.is_datetime64_any_dtype(df[c]):
             return c
     return None
-
-
-def _as_list_from_line_edit(s: str) -> List[str]:
-    parts = re.split(r"[,\s;]+", (s or "").strip())
-    return [p for p in (x.strip() for x in parts) if p]
 
 
 class _Editor(QDialog):
@@ -320,7 +315,7 @@ class _MissingDataViewerDialog(QDialog):
         dt_pref = getattr(self.host, "datetime_col", None)
         if dt_pref and dt_pref in df.columns:
             return dt_pref
-        for c in ["__dt_iso", "timestamp", "received_time", "datetime", "time", "date", "DateTime"]:
+        for c in ["__dt_iso", "received_time", "timestamp", "datetime", "time", "date", "DateTime"]:
             if c in df.columns: return c
         for c in df.columns:
             if pd.api.types.is_datetime64_any_dtype(df[c]): return c

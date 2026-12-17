@@ -41,7 +41,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from utils.alerts import REGISTRY, AlertSpec, Status
+from utils.alerts import REGISTRY, AlertSpec
 from utils.alerts.evaluator import load_specs, save_specs
 from utils.alerts.store import (
     ensure_alerts_tables,
@@ -176,13 +176,14 @@ class _AlertDelegate(QStyledItemDelegate):
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered  = bool(option.state & QStyle.StateFlag.State_MouseOver)
 
-        # Row background
+        # Row background (follows the app theme)
+        pal = _list_palette()
         if selected:
-            bg = QColor("#dbeafe")
+            bg = QColor(pal["sel"])
         elif hovered:
-            bg = QColor("#f0f9ff")
+            bg = QColor(pal["hover"])
         else:
-            bg = QColor("#ffffff")
+            bg = QColor(pal["bg"])
         painter.fillRect(r, bg)
 
         # Read custom roles
@@ -229,7 +230,7 @@ class _AlertDelegate(QStyledItemDelegate):
         fn.setPixelSize(12)
         fn.setBold(True)
         painter.setFont(fn)
-        painter.setPen(QPen(QColor("#111827") if enab_ else QColor("#9ca3af")))
+        painter.setPen(QPen(QColor(pal["text"]) if enab_ else QColor(pal["muted"])))
         fm = painter.fontMetrics()
         painter.drawText(
             QRect(tx, r.top() + 8, tw, 18),
@@ -242,7 +243,7 @@ class _AlertDelegate(QStyledItemDelegate):
         fk.setPixelSize(10)
         fk.setBold(False)
         painter.setFont(fk)
-        painter.setPen(QPen(QColor("#6b7280")))
+        painter.setPen(QPen(QColor(pal["hint"])))
         painter.drawText(
             QRect(tx, r.top() + 28, tw, 16),
             int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
@@ -293,7 +294,7 @@ def _build_host(db_path: str, table: str) -> Optional[_LiteHost]:
         with sqlite3.connect(db_path, timeout=10) as conn:
             rows = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
             cols = [r[1] for r in rows]
-            pref = ["timestamp", "received_time", "datetime", "time", "date"]
+            pref = ["received_time", "timestamp", "datetime", "time", "date"]
             lower = {c.lower(): c for c in cols}
             dt_col = next((lower[n] for n in pref if n in lower),
                           cols[0] if cols else None)
@@ -311,6 +312,20 @@ def _build_host(db_path: str, table: str) -> Optional[_LiteHost]:
 
 
 # ── Detail panel helpers ───────────────────────────────────────────────────────
+def _list_palette() -> dict:
+    """Colours of the alerts list for the current app theme (dark / light)."""
+    try:
+        from utils.Email_parser.ui_theme import is_dark
+        dark = is_dark()
+    except Exception:
+        dark = False
+    if dark:
+        return {"bg": "#111827", "sel": "#1e3a5f", "hover": "#1f2937", "text": "#e5e7eb",
+                "muted": "#6b7280", "hint": "#94a3b8", "border": "#334155"}
+    return {"bg": "#ffffff", "sel": "#dbeafe", "hover": "#f0f9ff", "text": "#111827",
+            "muted": "#9ca3af", "hint": "#6b7280", "border": "#e5e7eb"}
+
+
 def _divider() -> QFrame:
     f = QFrame()
     f.setFrameShape(QFrame.Shape.HLine)
@@ -452,7 +467,7 @@ class TableAlertsDialog(QDialog):
         # ── Splitter ──────────────────────────────────────────────────────────
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
         splitter.setHandleWidth(1)
-        splitter.setStyleSheet("QSplitter::handle { background: #e5e7eb; }")
+        splitter.setStyleSheet(f"QSplitter::handle {{ background: {_list_palette()['border']}; }}")
         outer.addWidget(splitter, 1)
 
         # ── Left: alert list ──────────────────────────────────────────────────
@@ -473,20 +488,21 @@ class TableAlertsDialog(QDialog):
         self._list.setItemDelegate(_AlertDelegate(self._list))
         self._list.setSpacing(0)
         self._list.setMouseTracking(True)
-        self._list.setStyleSheet("""
-            QListWidget {
-                border: 1px solid #e5e7eb;
+        _p = _list_palette()
+        self._list.setStyleSheet(f"""
+            QListWidget {{
+                border: 1px solid {_p['border']};
                 border-radius: 8px;
-                background: #ffffff;
+                background: {_p['bg']};
                 outline: none;
-            }
-            QListWidget::item {
+            }}
+            QListWidget::item {{
                 border: none;
                 padding: 0px;
                 background: transparent;
-            }
-            QListWidget::item:selected { background: #dbeafe; }
-            QListWidget::item:hover    { background: #f0f9ff; }
+            }}
+            QListWidget::item:selected {{ background: {_p['sel']}; }}
+            QListWidget::item:hover    {{ background: {_p['hover']}; }}
         """)
         self._list.currentRowChanged.connect(self._on_row_changed)
         lv.addWidget(self._list, 1)

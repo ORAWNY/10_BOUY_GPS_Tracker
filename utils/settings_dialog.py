@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from PyQt6.QtCore import QSettings, Qt
+from PyQt6.QtCore import QSettings
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QCheckBox, QLabel,
-    QDialogButtonBox, QWidget, QGroupBox, QComboBox, QFormLayout
+    QDialogButtonBox, QWidget, QGroupBox, QComboBox, QFormLayout, QSpinBox
 )
 
 ORG = "BuoyTools"
@@ -35,6 +35,13 @@ def _get_bool(settings: QSettings, key: str, default: bool) -> bool:
     return bool(val)
 
 
+def _get_int(settings: QSettings, key: str, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(settings.value(key, default))))
+    except Exception:
+        return default
+
+
 @dataclass
 class GuardrailSettings:
     # App lifecycle
@@ -44,6 +51,10 @@ class GuardrailSettings:
     restart_outlook_on_outlook_errors: bool = True
     restart_app_on_outlook_errors:     bool = True
     restart_on_programmatic_close: bool = True
+    # Long-running health
+    restart_on_high_memory: bool = True     # restart (between parser runs) above memory_limit_mb
+    memory_limit_mb: int = 3000
+    nightly_maintenance: bool = True        # SQLite ANALYZE / optimize / WAL checkpoint around 03:00
 
     # keys in QSettings
     _K_CRASH   = "guard/auto_restart_on_crash"
@@ -51,6 +62,9 @@ class GuardrailSettings:
     _K_PGM     = "guard/restart_on_programmatic_close"
     _K_RO_RE   = "guard/restart_outlook_on_outlook_errors"
     _K_RA_ROE  = "guard/restart_app_on_outlook_errors"
+    _K_MEM     = "guard/restart_on_high_memory"
+    _K_MEM_MB  = "guard/memory_limit_mb"
+    _K_NIGHT   = "guard/nightly_maintenance"
 
     @classmethod
     def load(cls) -> "GuardrailSettings":
@@ -61,6 +75,9 @@ class GuardrailSettings:
             restart_on_programmatic_close=_get_bool(s, cls._K_PGM, True),
             restart_outlook_on_outlook_errors=_get_bool(s, cls._K_RO_RE, True),
             restart_app_on_outlook_errors=_get_bool(s, cls._K_RA_ROE, True),
+            restart_on_high_memory=_get_bool(s, cls._K_MEM, True),
+            memory_limit_mb=_get_int(s, cls._K_MEM_MB, 3000, 500, 64000),
+            nightly_maintenance=_get_bool(s, cls._K_NIGHT, True),
         )
 
     def save(self) -> None:
@@ -70,6 +87,9 @@ class GuardrailSettings:
         s.setValue(self._K_PGM, self.restart_on_programmatic_close)
         s.setValue(self._K_RO_RE, self.restart_outlook_on_outlook_errors)
         s.setValue(self._K_RA_ROE, self.restart_app_on_outlook_errors)
+        s.setValue(self._K_MEM, self.restart_on_high_memory)
+        s.setValue(self._K_MEM_MB, int(self.memory_limit_mb))
+        s.setValue(self._K_NIGHT, self.nightly_maintenance)
 
 
 class SettingsDialog(QDialog):
@@ -134,6 +154,36 @@ class SettingsDialog(QDialog):
         vl_out.addWidget(self.chk_restart_outlook)
         vl_out.addWidget(self.chk_restart_app_on_outlook)
 
+        # ---- Long-running health ----
+        grp_health = QGroupBox("Long-running health (for PCs that run for months)")
+        form_h = QFormLayout(grp_health)
+        self.chk_mem = QCheckBox("Restart the app if it uses more memory than")
+        self.chk_mem.setChecked(self._result.restart_on_high_memory)
+        self.chk_mem.setToolTip("Checked every 5 minutes. The restart waits until no parser is running, "
+                                "saves the project and reopens it.")
+        self.spin_mem = QSpinBox()
+        self.spin_mem.setRange(500, 64000)
+        self.spin_mem.setSingleStep(250)
+        self.spin_mem.setSuffix(" MB")
+        self.spin_mem.setValue(int(self._result.memory_limit_mb))
+        mem_row = QHBoxLayout()
+        mem_row.addWidget(self.chk_mem)
+        mem_row.addWidget(self.spin_mem)
+        mem_row.addStretch(1)
+        form_h.addRow(mem_row)
+        self.chk_night = QCheckBox("Tidy up the database every night (around 03:00, when no parser is running)")
+        self.chk_night.setChecked(self._result.nightly_maintenance)
+        self.chk_night.setToolTip("SQLite ANALYZE + optimize and a WAL checkpoint: keeps queries fast as data grows.")
+        form_h.addRow(self.chk_night)
+        self.spin_days = QSpinBox()
+        self.spin_days.setRange(0, 3650)
+        self.spin_days.setSuffix(" days")
+        self.spin_days.setSpecialValueText("all data")
+        self.spin_days.setValue(int(QSettings(ORG, APP).value("data/memory_days", 90)))
+        self.spin_days.setToolTip("Project pages keep this much recent data in memory (0 = all). Picking an older "
+                                  "start date on a project page loads the older data on demand.")
+        form_h.addRow("Project pages keep in memory:", self.spin_days)
+
         # ---- Display group ----
         grp_display = QGroupBox("Display")
         form_disp = QFormLayout(grp_display)
@@ -159,7 +209,7 @@ class SettingsDialog(QDialog):
 
         # Info label
         info = QLabel("Note: Restarts are throttled to avoid loops.")
-        info.setStyleSheet("color:#666;")
+        info.setStyleSheet("color:#8a94a6;")
         info.setWordWrap(True)
 
         # Buttons
@@ -170,6 +220,7 @@ class SettingsDialog(QDialog):
         # Assemble
         root.addWidget(grp_app)
         root.addWidget(grp_outlook)
+        root.addWidget(grp_health)
         root.addWidget(grp_display)
         root.addWidget(info)
         root.addWidget(btns)
@@ -182,6 +233,10 @@ class SettingsDialog(QDialog):
 
         self._result.restart_outlook_on_outlook_errors = self.chk_restart_outlook.isChecked()
         self._result.restart_app_on_outlook_errors = self.chk_restart_app_on_outlook.isChecked()
+        self._result.restart_on_high_memory = self.chk_mem.isChecked()
+        self._result.memory_limit_mb = int(self.spin_mem.value())
+        self._result.nightly_maintenance = self.chk_night.isChecked()
+        QSettings(ORG, APP).setValue("data/memory_days", int(self.spin_days.value()))
 
         # Display prefs
         s = QSettings(ORG, APP)

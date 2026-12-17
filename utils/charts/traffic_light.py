@@ -5,7 +5,6 @@ import math
 
 import pandas as pd
 
-from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QDialog, QFormLayout,
     QLabel, QComboBox, QDoubleSpinBox, QPushButton, QLineEdit, QGroupBox

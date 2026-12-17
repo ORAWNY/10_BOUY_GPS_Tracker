@@ -13,7 +13,7 @@ from PyQt6.QtCore import QTimer, Qt
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QToolButton, QStyle, QTableWidget,
     QTableWidgetItem, QAbstractItemView, QMessageBox, QInputDialog, QCheckBox,
-    QFileDialog, QApplication, QDialog, QComboBox
+    QFileDialog, QApplication, QDialog
 )
 from PyQt6.QtGui import QColor, QBrush, QPalette
 
@@ -414,52 +414,6 @@ class AlertsTab(QWidget):
 
         self._log_quiet(f"AlertsTab ready ({self._timer_min} min interval)")
 
-    def _clear_alerts_history(self):
-        btn = QMessageBox.question(
-            self, "Clear alerts history",
-            "Clear ALL history entries for this table?\nThis cannot be undone.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No
-        )
-        if btn != QMessageBox.StandardButton.Yes:
-            return
-        try:
-            state_db_path = get_state_db_path_for(self.db_path)
-            conn = sqlite3.connect(state_db_path)
-            cur = conn.cursor()
-            cur.execute("DELETE FROM alerts_log WHERE table_name=?", (self.host.table_name,))
-            conn.commit()
-            conn.close()
-            self._load_alerts_log()
-            QMessageBox.information(self, "Alerts history", "History cleared.")
-            self._write_alerts_log(condition="history:cleared", notes="User cleared history")
-        except Exception as e:
-            QMessageBox.critical(self, "Clear history error", str(e))
-
-    def on_host_data_updated(self):
-        """
-        Call this when the parser refreshes host.df.
-        Lightweight: refreshes only live summary cells and recolors status.
-        Does NOT rebuild the table or reload history.
-        """
-        # Update Summary column only (uses live evaluate)
-        for r, spec in enumerate(self.specs):
-            try:
-                res = REGISTRY[spec.kind].evaluate(spec, self.host)
-                summary = res.get("summary", "")
-            except Exception:
-                summary = ""
-            item = self.table.item(r, self.COL_SUMMARY)
-            if item is None:
-                item = QTableWidgetItem(summary)
-                self.table.setItem(r, self.COL_SUMMARY, item)
-            else:
-                item.setText(summary)
-
-        # Status colors/text are based on persisted last_status (not live),
-        # so recolor is cheap and correct.
-        self._recolor_status_cells()
-
     def _debug_dump_flags(self):
         try:
             state_db_path = get_state_db_path_for(self.db_path)
@@ -472,9 +426,9 @@ class AlertsTab(QWidget):
             )
             rows = cur.fetchall()
             conn.close()
-            self._log(f"[alerts][debug] flags for {self.host.table_name}: {rows}")
+            self._log_quiet(f"[alerts][debug] flags for {self.host.table_name}: {rows}")
         except Exception as e:
-            self._log(f"[alerts][debug] dump failed: {e}")
+            self._log_quiet(f"[alerts][debug] dump failed: {e}")
 
     def view_selected(self):
         specs = self._selected_specs()
@@ -1147,12 +1101,17 @@ class AlertsTab(QWidget):
 
         # Reload specs from DB so changes made via TableAlertsDialog are picked up
         # without requiring a restart. Safe to do every cycle (DB read is fast).
+        # Rebuild the table only when the alert definitions changed: rebuilding evaluates every alert
+        # (also those not due yet) and was most of the refresh time after each parser run.
         try:
             from utils.alerts.evaluator import load_specs as _load_specs
             fresh = _load_specs(self.db_path, self.host.table_name)
             if fresh is not None:
-                self.specs = fresh
-                self.refresh_table()
+                sig = self._specs_signature(fresh)
+                if sig != getattr(self, "_specs_sig", None) or self.table.rowCount() != len(fresh):
+                    self.specs = fresh
+                    self.refresh_table()
+                    self._specs_sig = sig
         except Exception:
             pass
 
@@ -1210,6 +1169,7 @@ class AlertsTab(QWidget):
                 status: Status = res.get("status", Status.OFF)
                 observed = float(res.get("observed", 0.0))
                 summary = res.get("summary", "")
+                self._set_summary_cell(key, summary)
                 en = enrich_extra_for_log(spec, res, self.host)  # ensures threshold/lat/lon present
 
                 last = read_last_status(self.db_path, self.host.table_name, key)
@@ -1396,6 +1356,31 @@ class AlertsTab(QWidget):
 
         finally:
             self._eval_running = False
+
+    @staticmethod
+    def _specs_signature(specs) -> str:
+        try:
+            import json as _json
+            return _json.dumps([(str(getattr(s, "id", "")), s.kind, s.name, bool(s.enabled),
+                                 list(getattr(s, "recipients", []) or []), getattr(s, "payload", {}))
+                                for s in specs], sort_keys=True, default=str)
+        except Exception:
+            return str(id(specs))
+
+    def _set_summary_cell(self, key, summary: str) -> None:
+        """Update one alert's Summary cell after it was evaluated (no full table rebuild)."""
+        try:
+            for r in range(self.table.rowCount()):
+                it = self.table.item(r, self.COL_STATUS)
+                if it is not None and it.data(Qt.ItemDataRole.UserRole) == key:
+                    cell = self.table.item(r, self.COL_SUMMARY)
+                    if cell is None:
+                        self.table.setItem(r, self.COL_SUMMARY, QTableWidgetItem(summary))
+                    elif cell.text() != summary:
+                        cell.setText(summary)
+                    return
+        except Exception:
+            pass
 
     def _log_quiet(self, msg: str):
         # Default: quiet. Flip to False to re-enable console prints for debugging.

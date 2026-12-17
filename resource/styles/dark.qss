@@ -153,3 +153,7 @@ QFrame#row_resize_handle {
     border-radius: 0 0 6px 6px;
 }
 QFrame#row_resize_handle:hover { background: #334155; border-top-color: #64748b; }
+
+/* Outline ("ghost") buttons with a transparent background: readable text in this theme */
+QPushButton[ghost="true"], QToolButton[ghost="true"] { color: #e5e7eb; }
+QPushButton[ghost="true"]:disabled, QToolButton[ghost="true"]:disabled { color: #8a94a6; }

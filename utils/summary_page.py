@@ -6,12 +6,14 @@ import uuid as _uuid
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+import numpy as np
 import pandas as pd
 from PyQt6.QtGui import QBrush, QColor, QPainter, QPen
 from PyQt6.QtCore import Qt, QTimer, QRect
 
 from PyQt6.QtWidgets import (
     QWidget,
+    QSplitter,
     QVBoxLayout,
     QHBoxLayout,
     QLabel,
@@ -28,16 +30,17 @@ from PyQt6.QtWidgets import (
     QSpinBox,
     QFormLayout,
     QStyledItemDelegate,
-    QStyle,
-    QStyleOptionViewItem,
 )
 
 from utils.time_settings import local_zone, parse_series_to_local_naive
 from utils.alerts import REGISTRY, AlertSpec
 from utils.alerts import summary_stale_alerts as stale_mod
 from utils.alerts.evaluator import load_specs, save_specs
-from utils.alerts.store import ensure_alerts_tables, read_last_status, read_last_observed, read_current_settings
-from utils.constants import is_battery_column
+from utils.alerts.store import read_last_status, read_last_observed, read_current_settings
+from utils.constants import is_battery_column, is_project_table
+from utils.location_view import location_badge, is_location_spec
+from utils import availability as _av
+from utils import project_context
 
 # Force registration of the Stale handler (ensures REGISTRY["Stale"] exists)
 try:
@@ -58,7 +61,7 @@ def _list_user_tables(db_path: str) -> list[str]:
                 "WHERE type='table' AND name NOT LIKE 'sqlite_%' "
                 "ORDER BY name"
             )
-            return [r[0] for r in cur.fetchall()]
+            return [r[0] for r in cur.fetchall() if is_project_table(r[0])]
     except Exception:
         return []
 
@@ -73,7 +76,7 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> list[str]:
 
 def _choose_dt_col(conn: sqlite3.Connection, table: str) -> Optional[str]:
     cols = _table_columns(conn, table)
-    pref = ["timestamp", "received_time", "datetime", "time", "date"]
+    pref = ["received_time", "timestamp", "datetime", "time", "date"]
     lower = {c.lower(): c for c in cols}
     for name in pref:
         if name in lower:
@@ -129,18 +132,25 @@ def _status_color(level: str) -> QColor:
 # ------------------------- Columns -------------------------
 
 DEFAULT_COLS       = ["Project", "Since last", "Alerts", "Last DP"]
-ALL_AVAILABLE_COLS = ["Project", "Count", "Since last", "Alerts", "Battery", "Last DP", "First DP"]
+ALL_AVAILABLE_COLS = ["Project", "Group", "Count", "Since last", "Availability", "Alerts", "Battery", "Location",
+                      "Last DP", "First DP"]
+COLUMNS_VERSION = 2   # v2 added Group + Availability (shown once on old projects; can be removed)
 
 # Custom data roles
 ROLE_SINCE_LEVEL = int(Qt.ItemDataRole.UserRole) + 1
 ROLE_ALERTS      = int(Qt.ItemDataRole.UserRole) + 2  # list of (char, level, enabled)
 ROLE_BATTERY     = int(Qt.ItemDataRole.UserRole) + 3  # list of (value_str, level, enabled)
+ROLE_LOCATION    = int(Qt.ItemDataRole.UserRole) + 4  # [(text, level, enabled, note, spec_id)]
+ROLE_AVAIL_LEVEL = int(Qt.ItemDataRole.UserRole) + 5  # 'green' | 'amber' | 'red'
 
 # Column header icon prefixes (Unicode, consistent on Windows/Qt)
 _COL_ICONS = {
     "Project":    "📁",
+    "Group":      "▦",
+    "Availability": "📶",
     "Since last": "⏱",
     "Battery":    "⚡",
+    "Location":   "📍",
     "Last DP":    "❤",
     "Alerts":     "🔔",
 }
@@ -183,6 +193,21 @@ class SinceLastDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option, index):
         return super().sizeHint(option, index)
+
+
+class AvailabilityDelegate(QStyledItemDelegate):
+    """Availability column: filled traffic-light cell (green >= 85 %, amber >= 75 %, red below)."""
+    def paint(self, painter: QPainter, option, index):
+        level = str(index.data(ROLE_AVAIL_LEVEL) or "")
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        if not level:
+            return super().paint(painter, option, index)
+        painter.save()
+        painter.fillRect(option.rect, QColor(_av.LEVEL_FILL.get(level, "#868e96")))
+        painter.setPen(QPen(QColor(_av.LEVEL_TEXT.get(level, "#ffffff"))))
+        f = painter.font(); f.setBold(True); painter.setFont(f)
+        painter.drawText(option.rect, int(Qt.AlignmentFlag.AlignCenter), text)
+        painter.restore()
 
 
 # Kind char → display letter
@@ -266,8 +291,10 @@ class BatteryDelegate(QStyledItemDelegate):
     Text   = latest value of the monitored column (e.g. "12.4V").
     """
 
+    role = ROLE_BATTERY
+
     def paint(self, painter: QPainter, option, index):
-        badges = index.data(ROLE_BATTERY)
+        badges = index.data(self.role)
         super().paint(painter, option, index)
         if not badges:
             return
@@ -302,7 +329,7 @@ class BatteryDelegate(QStyledItemDelegate):
         painter.restore()
 
     def sizeHint(self, option, index):
-        badges = index.data(ROLE_BATTERY)
+        badges = index.data(self.role)
         from PyQt6.QtCore import QSize
         if not badges:
             return QSize(50, super().sizeHint(option, index).height())
@@ -313,6 +340,11 @@ class BatteryDelegate(QStyledItemDelegate):
             total_w += text_w + _BATT_HPAD * 2 + _BATT_GAP
         h = max(super().sizeHint(option, index).height(), _BATT_H + 6)
         return QSize(max(50, total_w), h)
+
+
+class LocationDelegate(BatteryDelegate):
+    """Location column: one pill — distance from the watch-circle centre (or the latest position)."""
+    role = ROLE_LOCATION
 
 
 # ------------------------- Config -------------------------
@@ -348,6 +380,7 @@ class SummaryState:
         return {
             "selected_tables": list(self.selected_tables),
             "columns": list(self.columns),
+            "columns_version": COLUMNS_VERSION,
             "sample_limit": int(self.sample_limit),
             "stale_cfg_by_table": dict(self.stale_cfg_by_table or {}),
         }
@@ -378,6 +411,12 @@ class SummaryState:
         for dc in DEFAULT_COLS:
             if dc not in cols:
                 cols.append(dc)
+        # v2: show the new Group + Availability columns once (user can remove them via Columns…)
+        if int(d.get("columns_version") or 1) < 2:
+            if "Group" not in cols:
+                cols.insert(cols.index("Project") + 1 if "Project" in cols else 0, "Group")
+            if "Availability" not in cols:
+                cols.insert(cols.index("Since last") + 1 if "Since last" in cols else len(cols), "Availability")
 
         sample = int(d.get("sample_limit") or 20000)
         sample = max(2000, min(sample, 200000))
@@ -553,6 +592,7 @@ class SummaryPage(QWidget):
 
         # table -> dict(count, last_dt, last_time_str, std_gap_str, std_gap_tip, since_last_level, since_last_tip, dt_col)
         self._stats_cache: Dict[str, Dict[str, Any]] = {}
+        self._avail_ts: Dict[str, Dict[str, Any]] = {}   # table -> {dt_col, ts (sorted np), raw_max, n}
         self._host_by_table: Dict[str, _LiteHost] = {}
         self._building = False
 
@@ -599,7 +639,24 @@ class SummaryPage(QWidget):
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table.cellClicked.connect(self._on_cell_clicked)
-        root.addWidget(self.table, 1)
+
+        # Group map above the table (drag the divider to resize or hide it)
+        self.open_group = None          # set by ProjectsView: open_group(name)
+        self._map_fix = {}
+        self._map_fix_t = 0.0
+        self._split = QSplitter(Qt.Orientation.Vertical, self)
+        try:
+            from utils.groups_map import GroupsMapWidget
+            self.group_map = GroupsMapWidget(self, open_group=lambda g: self.open_group and self.open_group(g))
+            self._split.addWidget(self.group_map)
+        except Exception as e:
+            print(f"[SummaryPage] group map unavailable: {e!r}")
+            self.group_map = None
+        self._split.addWidget(self.table)
+        self._split.setStretchFactor(0, 0)
+        self._split.setStretchFactor(1, 1)
+        self._split.setSizes([230, 600])
+        root.addWidget(self._split, 1)
 
         # Tick timer: updates “Since last” visually without DB calls
         self._tick = QTimer(self)
@@ -732,7 +789,19 @@ class SummaryPage(QWidget):
         if not table:
             return
 
-        if headers[col] in ("Alerts", "Battery"):
+        if headers[col] == "Battery":
+            self._open_battery_chart(table, row, col)
+            return
+
+        if headers[col] == "Location":
+            self._open_location(table)
+            return
+
+        if headers[col] == "Availability":
+            self._open_availability_view(table)
+            return
+
+        if headers[col] == "Alerts":
             self._open_alerts_dialog(table)
             return
 
@@ -740,6 +809,124 @@ class SummaryPage(QWidget):
             return
 
         self._open_stale_viewer(table)
+
+    def _battery_pill_index_at_cursor(self, row: int, col: int, n_pills: int) -> int:
+        """Return which pill in the Battery cell the mouse is over (mirrors BatteryDelegate.paint)."""
+        if n_pills <= 1:
+            return 0
+        try:
+            from PyQt6.QtGui import QCursor
+            pos = self.table.viewport().mapFromGlobal(QCursor.pos())
+            rect = self.table.visualRect(self.table.model().index(row, col))
+            it = self.table.item(row, col)
+            badges = it.data(ROLE_BATTERY) if it else None
+            fm = self.table.fontMetrics()
+            x = rect.left() + 4
+            for i, (value_str, *_rest) in enumerate(badges or []):
+                pill_w = fm.horizontalAdvance(str(value_str)) + _BATT_HPAD * 2
+                if pos.x() < x + pill_w + _BATT_GAP // 2:
+                    return i
+                x += pill_w + _BATT_GAP
+            return n_pills - 1
+        except Exception:
+            return 0
+
+    def _open_battery_chart(self, table: str, row: int, col: int):
+        """Open the battery voltage chart (Threshold viewer) for the clicked pill.
+
+        Falls back to the alerts dialog only when the table has no battery alert
+        to chart (e.g. the user removed them all).
+        """
+        try:
+            specs = load_specs(self.db_path, table)
+        except Exception:
+            specs = []
+        battery_specs = [s for s in specs if self._spec_is_battery(s)]
+        if not battery_specs:
+            self._open_alerts_dialog(table)
+            return
+
+        # Pills are built in the same order as battery_specs (see _load_battery_values)
+        it = self.table.item(row, col)
+        badges = (it.data(ROLE_BATTERY) if it else None) or []
+        idx = self._battery_pill_index_at_cursor(row, col, len(badges))
+        spec = None
+        if 0 <= idx < len(badges) and len(badges[idx]) > 4:
+            spec = next((s for s in battery_specs if str(s.id) == str(badges[idx][4])), None)
+        if spec is None:
+            spec = battery_specs[min(idx, len(battery_specs) - 1)]
+
+        handler = REGISTRY.get(spec.kind)
+        if not handler or not hasattr(handler, "create_viewer"):
+            self._open_alerts_dialog(table)
+            return
+
+        val_col = str((spec.payload or {}).get("column", "") or "")
+        try:
+            with sqlite3.connect(self.db_path, timeout=10) as conn:
+                dt_col = _choose_dt_col(conn, table)
+                if not dt_col or val_col not in _table_columns(conn, table):
+                    raise ValueError(f"Column '{val_col}' not found in {table}")
+                df = pd.read_sql_query(
+                    f'SELECT "{dt_col}", "{val_col}" FROM "{table}" '
+                    f'WHERE "{val_col}" IS NOT NULL '
+                    f'ORDER BY "{dt_col}" DESC LIMIT 200000',
+                    conn,
+                )
+        except Exception as e:
+            QMessageBox.warning(self, "Battery", f"Could not load battery data for {table}:\n{e}")
+            return
+        df = df.iloc[::-1].reset_index(drop=True)
+        df[dt_col] = parse_series_to_local_naive(df[dt_col])
+        host = _LiteHost(self.db_path, table, df, dt_col)
+        self._battery_host = host  # used by configure_spec() for "Edit thresholds"
+
+        try:
+            dlg = handler.create_viewer(spec, host, self)
+            dlg.setWindowTitle(f"{table} — {spec.name or val_col}")
+            try:
+                dlg.range_combo.setCurrentText("7 d")
+                dlg._rebuild()
+            except Exception:
+                pass
+            dlg.exec()
+        except Exception as e:
+            QMessageBox.critical(self, "Battery", str(e))
+            return
+        finally:
+            self._battery_host = None
+
+        # Thresholds may have been edited from the chart's "Edit thresholds" button
+        try:
+            save_specs(self.db_path, table, specs)
+        except Exception:
+            pass
+        self._refresh_alerts_cell_for_table(table)
+
+    def _open_location(self, table: str):
+        """Map of the latest positions; the user sets the watch circle there."""
+        try:
+            from utils.location_view import LocationDialog
+            with sqlite3.connect(self.db_path, timeout=10) as conn:
+                dt_col = _choose_dt_col(conn, table)
+            dlg = LocationDialog(self.db_path, table, dt_col, self)
+        except Exception as e:
+            QMessageBox.critical(self, "Location", f"Could not open the location map:\n{e}")
+            return
+        dlg.exec()
+        self._refresh_alerts_cell_for_table(table)
+
+    def _location_cell(self, table: str) -> QTableWidgetItem:
+        try:
+            with sqlite3.connect(self.db_path, timeout=5) as conn:
+                dt_col = _choose_dt_col(conn, table)
+            badges = location_badge(self.db_path, table, dt_col)
+        except Exception:
+            badges = []
+        it = QTableWidgetItem("")
+        it.setData(ROLE_LOCATION, badges)
+        it.setToolTip(badges[0][3] if badges else "No latitude/longitude columns found for this project.")
+        return it
 
     def _open_alerts_dialog(self, table: str):
         """Open the TableAlertsDialog for per-table alert management."""
@@ -818,6 +1005,18 @@ class SummaryPage(QWidget):
 
     # Used by StaleViewDialog._on_edit() (it checks for parent.configure_spec(spec))
     def configure_spec(self, spec: AlertSpec):
+        # Battery chart's "Edit thresholds" button: open the Threshold editor;
+        # _open_battery_chart saves the edited spec when the chart closes.
+        if getattr(spec, "kind", "") == "Threshold":
+            handler = REGISTRY.get("Threshold")
+            host = getattr(self, "_battery_host", None)
+            if handler and host is not None:
+                try:
+                    handler.create_editor(spec, host, self).exec()
+                except Exception as e:
+                    QMessageBox.critical(self, "Edit thresholds", str(e))
+            return
+
         table = str(getattr(spec, "id", "") or "")
         if not table:
             return
@@ -900,10 +1099,12 @@ class SummaryPage(QWidget):
                             last_dt = None
 
                     prev = new_cache.get(table, {})
+                    avail = self._availability_for(conn, table, dt_col, count, full=False)
                     new_cache[table] = {
                         "table": table,
                         "dt_col": dt_col,
                         "count": count,
+                        "avail": avail,
                         "last_dt": last_dt,
                         "last_time_str": _fmt_dt(last_dt),
                         "first_time_str": prev.get("first_time_str", "—"),
@@ -1005,6 +1206,7 @@ class SummaryPage(QWidget):
                         "table": table,
                         "dt_col": dt_col,
                         "count": count,
+                        "avail": self._availability_for(conn, table, dt_col, count, full=True),
                         "last_dt": last_dt,
                         "last_time_str": _fmt_dt(last_dt),
                         "first_time_str": _fmt_dt(first_dt),
@@ -1019,6 +1221,91 @@ class SummaryPage(QWidget):
 
         for table in list(self._stats_cache.keys()):
             self._recompute_status_for_table_from_cache(table)
+
+    # ---------------- data availability ----------------
+    def _availability_for(self, conn: sqlite3.Connection, table: str, dt_col: str, count: int,
+                          full: bool) -> Optional[_av.Availability]:
+        """Availability since the first reading. Timestamps are cached; a light refresh only reads new rows."""
+        ent = self._avail_ts.get(table)
+        try:
+            if full or not ent or ent.get("dt_col") != dt_col:
+                ent = None
+            else:
+                new = [r[0] for r in conn.execute(
+                    f'SELECT "{dt_col}" FROM "{table}" WHERE "{dt_col}" > ?', (ent["raw_max"],)).fetchall()]
+                if ent["n"] + len(new) != count:
+                    ent = None                      # rows changed some other way: read them all again
+                elif new:
+                    add = parse_series_to_local_naive(pd.Series(new)).dropna().to_numpy(dtype="datetime64[ns]")
+                    ent["ts"] = np.sort(np.concatenate([ent["ts"], add]))
+                    ent["raw_max"] = max([ent["raw_max"]] + [str(v) for v in new if v is not None])
+                    ent["n"] += len(new)
+            if ent is None:
+                vals = [r[0] for r in conn.execute(f'SELECT "{dt_col}" FROM "{table}"').fetchall()]
+                ts = parse_series_to_local_naive(pd.Series(vals)).dropna()
+                strs = [str(v) for v in vals if v is not None]
+                ent = {"dt_col": dt_col, "ts": np.sort(ts.to_numpy(dtype="datetime64[ns]")),
+                       "raw_max": max(strs) if strs else "", "n": len(vals)}
+            self._avail_ts[table] = ent
+            key = (ent["n"], project_context.interval_override_min(table))
+            if ent.get("iv_key") != key:           # re-detect the interval only when data / setting changed
+                ent["iv"] = _av.interval_for(table, ent["ts"])
+                ent["iv_key"] = key
+            iv, src = ent["iv"]
+            return _av.compute(ent["ts"], interval_s=iv, interval_source=src)
+        except Exception:
+            return None
+
+    def _availability_series(self, table: str):
+        """(sorted local timestamps, interval s, 'auto'|'set') for a table, from the cache (loaded if missing)."""
+        ent = self._avail_ts.get(table)
+        if not ent or ent.get("ts") is None:
+            try:
+                with sqlite3.connect(self.db_path, timeout=10) as conn:
+                    dt_col = _choose_dt_col(conn, table)
+                    if not dt_col:
+                        return None, None, "auto"
+                    count = conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+                    self._availability_for(conn, table, dt_col, count, full=True)
+            except Exception:
+                return None, None, "auto"
+            ent = self._avail_ts.get(table)
+            if not ent:
+                return None, None, "auto"
+        iv, src = _av.interval_for(table, ent["ts"])
+        return ent["ts"], iv, src
+
+    def _open_availability_view(self, table: str):
+        """Daily availability chart (bars per day, thresholds, mean ± 1σ) for the chosen span."""
+        try:
+            from utils.availability_view import AvailabilityViewDialog
+            dlg = AvailabilityViewDialog(table, lambda: self._availability_series(table),
+                                         on_edit_interval=lambda: self._edit_expected_interval(table), parent=self)
+        except Exception as e:
+            QMessageBox.critical(self, "Availability", f"Could not open the availability chart:\n{e}")
+            return
+        dlg.exec()
+
+    def _edit_expected_interval(self, table: str):
+        from PyQt6.QtWidgets import QInputDialog
+        ent = self._avail_ts.get(table) or {}
+        auto = _av.infer_interval_s(ent.get("ts")) if ent.get("ts") is not None else None
+        cur = project_context.interval_override_min(table) or 0
+        minutes, ok = QInputDialog.getInt(
+            self, "Expected data interval",
+            f"{table}\n\nOne reading expected every … minutes\n"
+            f"(0 = auto-detect from the data: currently {_av.fmt_interval(auto)}).\n\n"
+            "Used for the availability % here, on the group pages and on the project page. "
+            "Save the project to keep it.",
+            int(cur), 0, 10080, 1)
+        if not ok:
+            return
+        project_context.set_interval_override_min(table, minutes or None)
+        row = self._stats_cache.get(table)
+        if row is not None and ent.get("ts") is not None:
+            iv, src = _av.interval_for(table, ent["ts"])
+            row["avail"] = _av.compute(ent["ts"], interval_s=iv, interval_source=src)
+        self._render_from_cache()
 
     def _recompute_status_for_table_from_cache(self, table: str):
         row = self._stats_cache.get(table)
@@ -1121,6 +1408,10 @@ class SummaryPage(QWidget):
         if "Battery" in cols:
             batt_col = cols.index("Battery")
             self.table.setItemDelegateForColumn(batt_col, BatteryDelegate(self.table))
+        if "Location" in cols:
+            self.table.setItemDelegateForColumn(cols.index("Location"), LocationDelegate(self.table))
+        if "Availability" in cols:
+            self.table.setItemDelegateForColumn(cols.index("Availability"), AvailabilityDelegate(self.table))
 
     def _render_from_cache(self):
         tables_live = set(_list_user_tables(self.db_path))
@@ -1131,6 +1422,10 @@ class SummaryPage(QWidget):
         self._update_badge(tables)
 
         cols = list(self._state.columns)
+        group_of = {t: g for g, ts in project_context.table_groups(sorted(tables_live)).items() for t in ts}
+        if "Group" in cols:
+            order = {t: i for i, t in enumerate(tables)}
+            tables = sorted(tables, key=lambda t: (group_of.get(t, "").lower(), order[t]))
 
         self.table.clear()
         self.table.setColumnCount(len(cols))
@@ -1138,10 +1433,17 @@ class SummaryPage(QWidget):
 
         tips = {
             "Project":    "SQLite table name (one project per table).",
+            "Group":      "Folder group (the Outlook folder above the buoy's folder). Change with Groups… "
+                          "on the Projects list.",
+            "Availability": "Readings received / expected since parsing began (first reading to now). "
+                            "Click to view daily availability (variation over 7 d … All) and set the "
+                            "expected interval (auto-detected by default).",
             "Count":      "Total number of rows in the table.",
             "Since last": "Time since the most recent datapoint  ·  average gap. Click to view chart and edit thresholds.",
             "Alerts":     "Alert status per type. Click to manage alerts for this table.",
-            "Battery":    "Latest voltage value for each Threshold-type alert. Click to manage alerts.",
+            "Battery":    "Latest voltage for each battery sensor. Click a value to open its battery chart.",
+            "Location":   "Distance of the latest position from the watch circle (or the latest position when no "
+                          "circle is set). Click to see the map and set the watch circle.",
             "Last DP":    "Timestamp of the most recent datapoint (from last Refresh).",
             "First DP":   "Timestamp of the earliest datapoint in the table.",
         }
@@ -1175,6 +1477,21 @@ class SummaryPage(QWidget):
 
                 elif colname == "Count":
                     self.table.setItem(r, c, QTableWidgetItem(str(row.get("count", "—"))))
+
+                elif colname == "Group":
+                    self.table.setItem(r, c, QTableWidgetItem(group_of.get(table_name, "—")))
+
+                elif colname == "Availability":
+                    a = row.get("avail")
+                    it = QTableWidgetItem(a.text() if a else "—")
+                    if a:
+                        it.setData(ROLE_AVAIL_LEVEL, _av.level_for_pct(a.pct))
+                        it.setToolTip(a.tooltip() + "\nGreen >= 85 %, amber >= 75 %, red below."
+                                      "\nClick to set the expected interval.")
+                    else:
+                        it.setToolTip("Not enough data to work out the expected interval. Click to set it.")
+                    it.setTextAlignment(int(Qt.AlignmentFlag.AlignCenter))
+                    self.table.setItem(r, c, it)
 
                 elif colname == "Since last":
                     # Combined: "2h 30m  ·  avg 45m"
@@ -1218,6 +1535,9 @@ class SummaryPage(QWidget):
                     it.setToolTip("  |  ".join(tip_parts) if tip_parts else "No Threshold alerts configured. Click to add.")
                     self.table.setItem(r, c, it)
 
+                elif colname == "Location":
+                    self.table.setItem(r, c, self._location_cell(table_name))
+
                 elif colname == "Last DP":
                     it = QTableWidgetItem(row.get("last_time_str", "—"))
                     it.setToolTip("Most recent datapoint timestamp.")
@@ -1236,6 +1556,48 @@ class SummaryPage(QWidget):
 
         # Force a repaint so the delegate kicks in immediately
         self.table.viewport().update()
+        self._update_group_map()
+
+    # ------------------------------------------------------------------ group map
+    def _update_group_map(self, force_positions: bool = False):
+        """Markers per folder group: median of the projects' latest GPS fixes (re-read at most every
+        5 min), colour = worst of the projects' 'Since last' and availability levels."""
+        m = getattr(self, "group_map", None)
+        if m is None:
+            return
+        try:
+            import time as _time
+            from utils.groups_map import worst
+            from utils.location_view import last_fix
+            tables = sorted(self._stats_cache.keys())
+            if force_positions or _time.time() - getattr(self, "_map_fix_t", 0) > 300 \
+                    or set(tables) - set(getattr(self, "_map_fix", {})):
+                with sqlite3.connect(self.db_path, timeout=5) as conn:
+                    dts = {t: _choose_dt_col(conn, t) for t in tables}
+                self._map_fix = {t: last_fix(self.db_path, t, dts[t]) for t in tables}
+                self._map_fix_t = _time.time()
+            out = []
+            for g, members in project_context.table_groups(tables).items():
+                pts = [self._map_fix.get(t) for t in members if self._map_fix.get(t)]
+                if not pts:
+                    continue
+                lines, levels = [], []
+                for t in members:
+                    row = self._stats_cache.get(t) or {}
+                    a = row.get("avail")
+                    sl = row.get("since_last_level", "unknown")
+                    al = _av.level_for_pct(a.pct) if a else "unknown"
+                    levels += [sl, al]
+                    lines.append(f"  {t.split('_')[-1]}: last data {row.get('last_time_str', '—')}, "
+                                 f"availability {a.text() if a else '—'}")
+                lvl = worst(levels)
+                out.append({"name": g, "lat": float(np.median([p[0] for p in pts])),
+                            "lon": float(np.median([p[1] for p in pts])), "level": lvl,
+                            "tip": f"{g} — {len(members)} project{'s' if len(members) != 1 else ''} "
+                                   f"({len(pts)} with GPS)\n" + "\n".join(lines) + "\nClick to open the group."})
+            m.set_groups(out)
+        except Exception as e:
+            print(f"[SummaryPage] group map: {e!r}")
 
     def _tick_since_last_only(self):
         """Update only the Since last cell display + colour, without DB reads."""
@@ -1314,8 +1676,9 @@ class SummaryPage(QWidget):
 
         result = []
         for spec in specs:
-            # Battery threshold alerts belong in the Battery column, not here
-            if self._spec_is_battery(spec):
+            # Battery threshold alerts belong in the Battery column, the watch circle in Location
+            if self._spec_is_battery(spec) or is_location_spec(spec) or \
+                    (spec.kind == "Distance" and "Location" in (self._state.columns or [])):
                 continue
             kind_char  = self._KIND_TO_CHAR.get(spec.kind, spec.kind[:1].upper())
             spec_name  = str(spec.name or spec.kind)
@@ -1478,7 +1841,7 @@ class SummaryPage(QWidget):
                         else:
                             level = "unknown"
 
-                    result.append((value_str, level, enabled, na_reason))
+                    result.append((value_str, level, enabled, na_reason, str(spec.id)))
 
         except Exception:
             pass
@@ -1500,6 +1863,7 @@ class SummaryPage(QWidget):
         col_proj = headers.index("Project")
         col_alerts = headers.index("Alerts") if "Alerts" in headers else -1
         col_batt   = headers.index("Battery") if "Battery" in headers else -1
+        col_loc    = headers.index("Location") if "Location" in headers else -1
 
         for r in range(self.table.rowCount()):
             it_proj = self.table.item(r, col_proj)
@@ -1542,6 +1906,9 @@ class SummaryPage(QWidget):
                     else:
                         tip_parts.append(f"{v} ({'ON' if en else 'off'}, {lvl})")
                 it.setToolTip("  |  ".join(tip_parts) if tip_parts else "No Threshold alerts configured.")
+
+            if col_loc >= 0:
+                self.table.setItem(r, col_loc, self._location_cell(table))
 
             break
         self.table.viewport().update()

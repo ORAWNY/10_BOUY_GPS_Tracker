@@ -11,7 +11,7 @@ from matplotlib.patches import Wedge
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QFormLayout, QDialog, QHBoxLayout,
-    QComboBox, QDoubleSpinBox, QLineEdit, QPushButton, QLabel
+    QComboBox, QDoubleSpinBox, QLineEdit, QPushButton
 )
 
 from utils.charts import register, TypeHandlerBase, ChartSpec
@@ -183,11 +183,11 @@ class GaugeHandler(TypeHandlerBase):
         }
 
     def create_editor(self, spec: ChartSpec, columns: List[str],
-                      parent: Optional[Widget] = None) -> QDialog:
+                      parent: Optional[QWidget] = None) -> QDialog:
         return GaugeEditor(spec, columns, parent)
 
     def create_renderer(self, spec: ChartSpec, get_df: Callable[[], pd.DataFrame],
-                        columns: List[str], parent: Optional[Widget] = None,
+                        columns: List[str], parent: Optional[QWidget] = None,
                         get_df_full: Optional[Callable[[], pd.DataFrame]] = None) -> QWidget:
         return GaugeRenderer(spec, get_df, columns, parent)
 

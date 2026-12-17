@@ -10,13 +10,16 @@ import re
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QRunnable, QThreadPool
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
-    QTableWidget, QTableWidgetItem, QCheckBox, QSpinBox, QHeaderView,
+    QCheckBox,
     QScrollArea, QFrame, QLineEdit, QMessageBox,
 )
-from utils.collapsible_section import CollapsibleSection
+from utils.collapsible_section import CollapsibleSection, ElidedLabel
 
 from .email_parser_dialog import EmailParserDialog
 from .email_parser_core import EmailParserConfig as CoreConfig, run_parser as core_run_parser
+from .email_parser_outlook import (
+    cleanup_outlook_logging, quit_outlook_gracefully, start_outlook_process,
+)
 
 
 # --------------------------- Manager-side model ---------------------------
@@ -41,7 +44,8 @@ class _RunTask(QRunnable):
 
 class EmailParserManager(QObject):
     """
-    Holds parser configs, persists them, and runs them on a GLOBAL interval.
+    Holds parser configs, persists them, and runs each one on its own interval
+    (core.auto_run_interval_min, set in the parser's Configure dialog).
 
     Guardrails:
       - Auto-restart Outlook on Outlook/COM errors (optional).
@@ -50,11 +54,11 @@ class EmailParserManager(QObject):
     log = pyqtSignal(str)
     request_refresh_tabs = pyqtSignal(str, bool)  # (db_path, force)
     app_restart_requested = pyqtSignal(str)       # reason
+    settings_changed = pyqtSignal()               # a run changed a parser setting (save the project)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._parsers: List[ManagedParser] = []
-        self._global_interval_min: int = 15
         self._pool = QThreadPool.globalInstance()
         # Ensure Outlook/Webhook aren’t hit in parallel
         self._pool.setMaxThreadCount(1)
@@ -88,24 +92,25 @@ class EmailParserManager(QObject):
             "folder not found",
             "-2147221233",
             "-2147352567",
+            "shared resources",      # "Outlook has exhausted all shared resources"
+            "-2147221234",           # MAPI_E_NOT_ENOUGH_RESOURCES
+            "-2147024882",           # E_OUTOFMEMORY
         )
         return any(n in s for n in needles)
 
     @staticmethod
-    def _restart_outlook(wait_s: float = 12.0):
+    def _restart_outlook(wait_s: float = 20.0):
+        """Close Outlook (gracefully first, so it releases its resources and
+        flushes its mail store), then start it again as a normal process."""
         try:
             if sys.platform.startswith("win"):
-                try:
-                    subprocess.run(["taskkill", "/F", "/IM", "OUTLOOK.EXE"], capture_output=True)
-                except Exception:
-                    pass
-                try:
-                    subprocess.Popen(["cmd", "/c", "start", "", "outlook.exe"], shell=True)
-                except Exception:
+                if not quit_outlook_gracefully(wait_s=30.0):
                     try:
-                        os.startfile("outlook")
+                        subprocess.run(["taskkill", "/F", "/IM", "OUTLOOK.EXE"], capture_output=True)
                     except Exception:
                         pass
+                    time.sleep(3.0)
+                start_outlook_process()
         finally:
             time.sleep(wait_s)
 
@@ -136,10 +141,7 @@ class EmailParserManager(QObject):
         Persist the ENTIRE CoreConfig (so we don't forget new fields like FTP ones).
         Falls back to a manual dict if to_dict() isn't available for any reason.
         """
-        payload: Dict[str, Any] = {
-            "global_interval_min": self._global_interval_min,
-            "parsers": []
-        }
+        payload: Dict[str, Any] = {"parsers": []}
 
         for p in self._parsers:
             # Prefer the dataclass serializer if present
@@ -159,6 +161,7 @@ class EmailParserManager(QObject):
                     "db_path": p.core.db_path,
                     "folder_paths": list(p.core.folder_paths or []),
                     "auto_run": bool(p.core.auto_run),
+                    "auto_run_interval_min": int(getattr(p.core, "auto_run_interval_min", 15) or 15),
                     "output_format": p.core.output_format,
                     "output_dir": p.core.output_dir,
                     "file_granularity": p.core.file_granularity,
@@ -217,11 +220,14 @@ class EmailParserManager(QObject):
         if not payload:
             return
 
-        self._global_interval_min = int(payload.get("global_interval_min", 15))
+        # Projects saved before 2.0 had one interval for all parsers: give it to each parser once
+        legacy_iv = payload.get("global_interval_min")
 
         for raw in payload.get("parsers", []):
             c = raw.get("core", raw) or {}
             core = CoreConfig.from_dict(c)
+            if "auto_run_interval_min" not in c and legacy_iv:
+                core.auto_run_interval_min = max(1, int(legacy_iv))
             name = raw.get("name") or self._derive_name(core)
             refresh_tabs = bool(raw.get("refresh_tabs", False))
 
@@ -287,14 +293,15 @@ class EmailParserManager(QObject):
         mp.name = new_name
         self.log.emit(f"Renamed parser '{old_name}' → '{new_name}'")
 
-    def set_global_interval(self, minutes: int):
-        minutes = max(1, int(minutes))
-        self._global_interval_min = minutes
-        self._rebuild_all_timers()
-        self.log.emit(f"Global interval set to {minutes} min")
-
     def parsers(self) -> List[ManagedParser]:
         return self._parsers
+
+    def is_busy(self) -> bool:
+        """True while a parser run is in progress or queued (one runs at a time)."""
+        try:
+            return self._pool.activeThreadCount() > 0
+        except Exception:
+            return False
 
     def run_now(self, index: int, *, force_refresh: bool = True):
         if 0 <= index < len(self._parsers):
@@ -319,19 +326,34 @@ class EmailParserManager(QObject):
         if not p.core.auto_run:
             return
 
+        minutes = max(1, int(getattr(p.core, "auto_run_interval_min", 15) or 15))
         p.timer = QTimer(self)
-        p.timer.setInterval(max(1, self._global_interval_min) * 60 * 1000)
+        p.timer.setInterval(minutes * 60 * 1000)
         p.timer.timeout.connect(lambda mp=p: self.run_now(self._parsers.index(mp), force_refresh=False))
         p.timer.start()
-        self.log.emit(f"Auto-update ON for '{p.name}' every {self._global_interval_min} min")
+        self.log.emit(f"Auto-update ON for '{p.name}' every {minutes} min")
 
     # -------------------- Runner --------------------
+    def _housekeeping(self):
+        """Hourly: delete Outlook trace files older than 2 days from %TEMP%/Outlook Logging."""
+        try:
+            n, freed = cleanup_outlook_logging(max_age_days=2.0)
+            if n:
+                self.log.emit(f"Housekeeping: deleted {n} old Outlook log file(s) ({freed / 1e9:.2f} GB)")
+        except Exception:
+            pass
+
     def _run_one_index(self, idx: int, force_refresh: bool):
         mp = self._parsers[idx]
+        self._housekeeping()
         try:
             self.log.emit(f"[{mp.name}] Running parser…")
+            was_reset = bool(getattr(mp.core, "reset_state_before_run", False))
             core_run_parser(mp.core, logger=lambda s: self.log.emit(f"[{mp.name}] {s}"))
             self.log.emit(f"[{mp.name}] Update complete.")
+            if was_reset and not getattr(mp.core, "reset_state_before_run", False):
+                # the one-shot 'reload all emails' was used: save it as off
+                self.settings_changed.emit()
             if mp.refresh_tabs:
                 self.request_refresh_tabs.emit(mp.core.db_path, force_refresh)
             return
@@ -394,6 +416,12 @@ _BTN_SS = (
     "QPushButton:hover   { background: rgba(128,128,128,0.15); }"
     "QPushButton:pressed { background: rgba(128,128,128,0.3); }"
 )
+def _ghost(btn):
+    """Outline button: text colour comes from the theme QSS (QPushButton[ghost="true"])."""
+    btn.setStyleSheet(_BTN_SS)
+    btn.setProperty("ghost", True)
+
+
 _BTN_BLUE_SS = (
     "QPushButton { font-size: 11px; border: none; border-radius: 5px; "
     "  padding: 3px 10px; background: #2563eb; color: #ffffff; font-weight: 600; }"
@@ -425,7 +453,6 @@ class _ParserCard(CollapsibleSection):
         # ── Auto-run toggle (always visible in header) ───────────────────────
         self._auto_chk = QCheckBox("Auto")
         self._auto_chk.setChecked(mp.core.auto_run)
-        self._auto_chk.setToolTip("Run on the global timer interval")
         self._auto_chk.toggled.connect(self._on_auto_toggled)
         self.add_header_widget(self._auto_chk)
 
@@ -439,10 +466,25 @@ class _ParserCard(CollapsibleSection):
         fmt  = (mp.core.output_format or "db").upper()
         dest = mp.core.db_path if fmt == "DB" else (mp.core.output_dir or "—")
         src  = "Webhook" if getattr(mp.core, "webhook_enabled", False) else (mp.core.mailbox or "Outlook")
-        info = QLabel(f"<b>Source:</b> {src}   <b>Format:</b> {fmt}   <b>Output:</b> {dest}")
+        info = QLabel(f"<b>Source:</b> {src}   <b>Format:</b> {fmt}")
         info.setWordWrap(True)
         info.setStyleSheet("font-size: 11px; background: transparent;")
         body_lay.addWidget(info)
+        out_row = QHBoxLayout()
+        out_row.setSpacing(4)
+        out_lbl = QLabel("<b>Output:</b>")
+        out_lbl.setStyleSheet("font-size: 11px; background: transparent;")
+        out_row.addWidget(out_lbl)
+        # long paths are shortened in the middle (full path in the tooltip)
+        out_path = ElidedLabel(dest, mode=Qt.TextElideMode.ElideMiddle)
+        out_path.setStyleSheet("font-size: 11px; background: transparent;")
+        out_row.addWidget(out_path, 1)
+        body_lay.addLayout(out_row)
+        self._auto_info = QLabel("")
+        self._auto_info.setWordWrap(True)
+        self._auto_info.setStyleSheet("font-size: 11px; background: transparent;")
+        body_lay.addWidget(self._auto_info)
+        self.update_interval()
 
         # Refresh-tabs toggle
         ref_row = QHBoxLayout()
@@ -457,34 +499,35 @@ class _ParserCard(CollapsibleSection):
         rename_row = QHBoxLayout()
         rename_row.addWidget(QLabel("Name:"))
         self._name_edit = QLineEdit(mp.name)
-        self._name_edit.setFixedHeight(26)
+        self._name_edit.setMinimumHeight(30)
         rename_row.addWidget(self._name_edit, 1)
         btn_rename = QPushButton("Rename")
-        btn_rename.setFixedHeight(26)
-        btn_rename.setStyleSheet(_BTN_SS)
+        btn_rename.setMinimumHeight(30)
+        _ghost(btn_rename)
         btn_rename.clicked.connect(self._on_rename)
         rename_row.addWidget(btn_rename)
         body_lay.addLayout(rename_row)
+        self._name_edit.setMinimumWidth(60)
 
         # Action buttons
         act_row = QHBoxLayout()
         act_row.setSpacing(6)
         btn_run = QPushButton("▶  Run Now")
-        btn_run.setFixedHeight(28)
+        btn_run.setMinimumHeight(28)
         btn_run.setStyleSheet(_BTN_BLUE_SS)
         btn_run.clicked.connect(self._on_run)
         act_row.addWidget(btn_run)
 
         btn_edit = QPushButton("⚙  Configure…")
-        btn_edit.setFixedHeight(28)
-        btn_edit.setStyleSheet(_BTN_SS)
+        btn_edit.setMinimumHeight(28)
+        _ghost(btn_edit)
         btn_edit.clicked.connect(self._on_edit)
         act_row.addWidget(btn_edit)
 
         act_row.addStretch(1)
 
-        btn_remove = QPushButton("✕  Remove")
-        btn_remove.setFixedHeight(28)
+        btn_remove = QPushButton("✕ Remove")
+        btn_remove.setMinimumHeight(28)
         btn_remove.setStyleSheet(_BTN_RED_SS)
         btn_remove.clicked.connect(self._on_remove)
         act_row.addWidget(btn_remove)
@@ -500,8 +543,20 @@ class _ParserCard(CollapsibleSection):
         self._status_pill.setText(labels.get(state, state))
         self._status_pill.setStyleSheet(_PILL_SS.get(state, _PILL_SS["idle"]))
 
+    def update_interval(self):
+        """Show this parser's auto-run interval on the card (header + body)."""
+        minutes = int(getattr(self._mp.core, "auto_run_interval_min", 15) or 15)
+        on = self._auto_chk.isChecked()
+        self._auto_chk.setText(f"Auto · {minutes} min")
+        self._auto_chk.setToolTip(f"Run automatically every {minutes} min (change the interval in Configure)")
+        self._auto_info.setText(f"<b>Auto-run:</b> every {minutes} min" if on else
+                                "<b>Auto-run:</b> off (tick Auto to run every "
+                                f"{minutes} min)")
+
     def _on_auto_toggled(self, checked: bool):
         self._dock.mgr.set_auto_update(self._index, checked)
+        self.update_interval()
+        self._dock.mgr.settings_changed.emit()      # keep the project file in step
 
     def _on_ref_toggled(self, checked: bool):
         self._dock.mgr.set_refresh_tabs(self._index, checked)
@@ -543,6 +598,9 @@ class EmailParsersDock(QWidget):
     Expand a card to see its source, output, controls, and rename/remove options.
     """
 
+    export_requested = pyqtSignal()
+    import_requested = pyqtSignal()
+
     def __init__(self, mgr: EmailParserManager, parent=None):
         super().__init__(parent)
         self.mgr = mgr
@@ -553,36 +611,42 @@ class EmailParsersDock(QWidget):
         root.setSpacing(6)
 
         # ── Top bar ──────────────────────────────────────────────────────────
+        # row 1: title + main actions
         top = QHBoxLayout()
-        top.setSpacing(8)
-
+        top.setSpacing(6)
         title = QLabel("Email / Webhook Parsers")
         title.setStyleSheet("font-weight: 600; font-size: 12px;")
+        title.setWordWrap(True)          # wraps instead of forcing the panel wider
         top.addWidget(title, 1)
-
-        top.addWidget(QLabel("Interval:"))
-        self.spin_global = QSpinBox()
-        self.spin_global.setRange(1, 10000)
-        self.spin_global.setValue(self.mgr._global_interval_min)
-        self.spin_global.setSuffix(" min")
-        self.spin_global.setFixedWidth(80)
-        self.spin_global.setToolTip("Global auto-run interval (minutes)")
-        self.spin_global.valueChanged.connect(self.mgr.set_global_interval)
-        top.addWidget(self.spin_global)
-
         self.btn_run_all = QPushButton("▶▶ Run All")
-        self.btn_run_all.setFixedHeight(28)
+        self.btn_run_all.setMinimumHeight(28)
         self.btn_run_all.setStyleSheet(_BTN_BLUE_SS)
         self.btn_run_all.clicked.connect(self._run_all_clicked)
         top.addWidget(self.btn_run_all)
-
         self.btn_add = QPushButton("＋ Add")
-        self.btn_add.setFixedHeight(28)
-        self.btn_add.setStyleSheet(_BTN_SS)
+        self.btn_add.setMinimumHeight(28)
+        _ghost(self.btn_add)
         self.btn_add.clicked.connect(self._add_clicked)
         top.addWidget(self.btn_add)
-
         root.addLayout(top)
+
+        # row 2: sharing
+        row3 = QHBoxLayout()
+        row3.setSpacing(6)
+        row3.addStretch(1)
+        self.btn_export = QPushButton("⇪ Export…")
+        self.btn_export.setMinimumHeight(28)
+        _ghost(self.btn_export)
+        self.btn_export.setToolTip("Save parsers and their lookup files to a .hpparsers file for another computer")
+        self.btn_export.clicked.connect(self.export_requested.emit)
+        self.btn_import = QPushButton("⇩ Import…")
+        self.btn_import.setMinimumHeight(28)
+        _ghost(self.btn_import)
+        self.btn_import.setToolTip("Add parsers (with their lookups) from a .hpparsers file")
+        self.btn_import.clicked.connect(self.import_requested.emit)
+        row3.addWidget(self.btn_export)
+        row3.addWidget(self.btn_import)
+        root.addLayout(row3)
 
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
@@ -593,6 +657,8 @@ class EmailParsersDock(QWidget):
         self._scroll = QScrollArea(self)
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        # cards fit the panel width (no sideways scrolling)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         root.addWidget(self._scroll, 1)
 
         self._cards_widget = QWidget()
@@ -641,22 +707,39 @@ class EmailParsersDock(QWidget):
             card.set_status("running")
         self.mgr.run_all_now()
 
+    def _shared_lookups(self) -> list:
+        """Lookup files the existing parsers use, most used first."""
+        count: dict = {}
+        for mp in self.mgr.parsers():
+            p = (getattr(mp.core, "lookup_path", "") or "").strip()
+            if p and os.path.isfile(p):
+                count[p] = count.get(p, 0) + 1
+        return sorted(count, key=lambda p: -count[p])
+
     def _add_clicked(self):
-        dlg = EmailParserDialog(self)
+        dlg = EmailParserDialog(self, shared_lookups=self._shared_lookups())
         if dlg.exec() == dlg.DialogCode.Accepted:
             core_cfg = dlg.get_config()
             name = EmailParserManager._derive_name(core_cfg)
             self.mgr.add_parser(core_cfg, name=name)
             self.reload()
+            self.mgr.settings_changed.emit()     # keep the project file in step
 
     def _edit_one(self, index: int):
         if 0 <= index < len(self.mgr._parsers):
             mp = self.mgr._parsers[index]
-            dlg = EmailParserDialog(self, initial=mp.core)
+            def apply(cfg):
+                # Save in Configure headers: store this parser and the project straight away
+                self.mgr.update_parser(index, cfg)
+                self.reload()
+                self.mgr.settings_changed.emit()
+
+            dlg = EmailParserDialog(self, initial=mp.core, shared_lookups=self._shared_lookups(), on_apply=apply)
             if dlg.exec() == dlg.DialogCode.Accepted:
                 new_core = dlg.get_config()
                 self.mgr.update_parser(index, new_core)
                 self.reload()
+                self.mgr.settings_changed.emit()     # keep the project file in step
 
     def _on_log(self, msg: str):
         """Update card status pill based on log messages."""

@@ -11,6 +11,10 @@ from typing import Iterable, Optional, Tuple
 
 # ---------------- paths ----------------
 
+_DIRS_MADE: set = set()
+_WAL_SET: set = set()
+
+
 def _alerts_dir_for(main_db_path: str) -> str:
     """
     Prefer the project alerts directory exposed by the GUI via BUOY_ALERTS_DIR.
@@ -19,7 +23,9 @@ def _alerts_dir_for(main_db_path: str) -> str:
     d = os.environ.get("BUOY_ALERTS_DIR", "").strip()
     if not d:
         d = os.path.join(os.path.dirname(os.path.abspath(main_db_path)), "alerts")
-    os.makedirs(d, exist_ok=True)
+    if d not in _DIRS_MADE:          # makedirs on every call cost ~0.3 s per refresh
+        os.makedirs(d, exist_ok=True)
+        _DIRS_MADE.add(d)
     return d
 
 def get_state_db_path_for(main_db_path: str) -> str:
@@ -31,10 +37,12 @@ def get_state_db_path_for(main_db_path: str) -> str:
 
 def _connect(main_db_path: str) -> sqlite3.Connection:
     path = get_state_db_path_for(main_db_path)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     conn = sqlite3.connect(path, timeout=30)
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
+        # journal_mode=WAL is stored in the database file, so set it once per process.
+        if path not in _WAL_SET:
+            conn.execute("PRAGMA journal_mode=WAL")
+            _WAL_SET.add(path)
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
     except Exception:

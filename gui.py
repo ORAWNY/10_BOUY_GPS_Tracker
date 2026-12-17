@@ -1,7 +1,6 @@
 import sys, os, json, sqlite3, tempfile, importlib, time
 from dataclasses import dataclass, asdict
 from typing import Optional, Dict, Any
-import shutil
 import logging, traceback
 from logging.handlers import TimedRotatingFileHandler
 from collections import deque
@@ -14,16 +13,17 @@ from PyQt6.QtWidgets import (
     QFileDialog, QLabel, QMessageBox,
     QMenuBar, QToolBar, QSplashScreen, QProgressDialog, QStyle, QStatusBar,
     QPlainTextEdit, QProgressBar, QDockWidget, QPushButton, QLineEdit, QCheckBox, QSizePolicy,
-    QDialog, QFormLayout, QComboBox, QDialogButtonBox, QTabWidget, QRadioButton
+    QDialog, QFormLayout, QComboBox, QDialogButtonBox, QTabWidget
 )
 
 from PyQt6.QtGui import QAction, QIcon, QPixmap, QGuiApplication, QTextCursor
-from PyQt6.QtCore import Qt, QTimer, QRunnable, QThreadPool, QDateTime, QProcess, QFile, QTextStream, QCoreApplication
+from PyQt6.QtCore import Qt, QTimer, QRunnable, QThreadPool, QDateTime, QProcess, QFile, QTextStream, QCoreApplication, QEvent
 
 # === modular email parser imports ===
-from utils.Email_parser.email_parser_dialog import EmailParserDialog
 from utils.Email_parser.email_parsers_dock import EmailParsersDock, EmailParserManager
 from utils.settings_dialog import GuardrailSettings, SettingsDialog
+from utils import project_context
+from utils import project_bundle
 
 # ui dialogs
 from ui.db_viewer_dialog import DBViewerDialog
@@ -58,22 +58,6 @@ def _asset_path(*parts: str) -> str:
             return p
     return candidates[0]
 
-def themed_icon(name: str, theme: str) -> QIcon:
-    """
-    Loads icons from resources/icons.
-    Expect files like:
-      save_light.png, save_dark.png, refresh_light.png, refresh_dark.png
-    """
-    suffix = "light" if (theme or "").lower() == "dark" else "dark"
-    # NOTE: suffix is inverted because dark theme needs LIGHT icons.
-    # If you name them differently, swap logic.
-    path = _asset_path("icons", f"{name}_{suffix}.png")
-    if os.path.exists(path):
-        return QIcon(path)
-    return QIcon()  # fallback
-
-
-
 # ---------- Splash warmup ----------
 class _WarmupTask(QRunnable):
     def run(self):
@@ -95,6 +79,8 @@ class ProjectData:
     email_parsers: Dict[str, Any] = None
     summary: Dict[str, Any] = None
     time: Dict[str, Any] = None
+    groups: Dict[str, Any] = None          # folder-group overrides + group page settings
+    availability: Dict[str, Any] = None    # expected data interval per table
 
     def to_json_obj(self, base_dir: str) -> Dict[str, Any]:
         d = asdict(self)
@@ -122,6 +108,8 @@ class ProjectData:
             email_parsers=ep or {},
             summary=d.get("summary") or {},
             time=d.get("time") or {"tz_name": "Europe/Dublin", "dayfirst": True, "assume_naive_is_local": True},
+            groups=d.get("groups") or {},
+            availability=d.get("availability") or {},
         )
 
 
@@ -487,7 +475,8 @@ class TimeSettingsDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("HydraParse_1.0")
+        from utils.version import APP_NAME, APP_VERSION
+        self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
         self.resize(1300, 850)
 
         self.db_path: Optional[str] = None
@@ -507,6 +496,14 @@ class MainWindow(QMainWindow):
 
         self.parser_mgr = EmailParserManager(self)
         self.parser_mgr.request_refresh_tabs.connect(self._on_parser_refresh_request)
+        self.parser_mgr.settings_changed.connect(self._on_parser_settings_changed)
+        try:
+            from utils import export_monitor
+            export_monitor.set_hooks(
+                sources=lambda: [(p.name, p.core) for p in self.parser_mgr.parsers()],
+                save=self._on_parser_settings_changed)
+        except Exception as e:
+            logging.getLogger("BuoyApp").warning("TXT exports monitor unavailable: %s", e)
 
         # ---- Guardrails settings (single source) ----
         self.guard = GuardrailSettings.load()
@@ -522,6 +519,14 @@ class MainWindow(QMainWindow):
         self.parser_mgr.set_auto_restart_outlook(self.guard.restart_outlook_on_outlook_errors)
         self.parser_mgr.set_restart_app_on_outlook_fail(self.guard.restart_app_on_outlook_errors)
         self.parser_mgr.app_restart_requested.connect(self._on_app_restart_requested)
+
+        # Long-running health: memory limit restart + nightly database tidy-up (every 5 min)
+        self._maint_result = None
+        self._mem_wait_logged = False
+        self._health_timer = QTimer(self)
+        self._health_timer.setInterval(5 * 60 * 1000)
+        self._health_timer.timeout.connect(self._health_tick)
+        self._health_timer.start()
 
         self.setCentralWidget(QWidget())
 
@@ -768,6 +773,114 @@ class MainWindow(QMainWindow):
         if os.path.isfile(path):
             self._load_project_from_path(path)
 
+    # -------------- Long-running health --------------
+    @staticmethod
+    def _process_memory_mb() -> float:
+        """Private memory of this process in MB (Windows; 0 if unknown)."""
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            class _PMC(ctypes.Structure):
+                _fields_ = [("cb", wt.DWORD), ("PageFaultCount", wt.DWORD)] + [
+                    (n, ctypes.c_size_t) for n in (
+                        "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+                        "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage",
+                        "PeakPagefileUsage", "PrivateUsage")]
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = wt.HANDLE
+            ps = ctypes.windll.psapi
+            ps.GetProcessMemoryInfo.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD]
+            c = _PMC()
+            c.cb = ctypes.sizeof(_PMC)
+            if ps.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(c), c.cb):
+                return c.PrivateUsage / 1e6
+        except Exception:
+            pass
+        return 0.0
+
+    def _health_tick(self):
+        g = getattr(self, "guard", None)
+        if g is None:
+            return
+        if self._maint_result:
+            self.activity.log(self._maint_result)
+            self._maint_result = None
+        busy = self.parser_mgr.is_busy()
+
+        # 1) Memory safety net: restart between parser runs, never twice within 6 h for this reason
+        try:
+            mb = self._process_memory_mb()
+            if g.restart_on_high_memory and mb and mb > float(g.memory_limit_mb):
+                s = QSettings("BuoyTools", "DBViewer")
+                last_reason = str(s.value("guard/last_restart_reason", ""))
+                last_ts = QDateTime.fromString(str(s.value("guard/last_restart_ts", "")), "yyyy-MM-dd HH:mm:ss")
+                recent = last_ts.isValid() and last_ts.secsTo(QDateTime.currentDateTime()) < 6 * 3600
+                if last_reason == "high_memory" and recent:
+                    if not self._mem_wait_logged:
+                        self.activity.log(f"WARN: memory {mb:.0f} MB is above the {g.memory_limit_mb} MB limit again "
+                                          "within 6 h of a restart: not restarting again. Raise the limit in Settings.")
+                        self._mem_wait_logged = True
+                elif busy:
+                    if not self._mem_wait_logged:
+                        self.activity.log(f"Memory {mb:.0f} MB > {g.memory_limit_mb} MB: restarting after the "
+                                          "current parser run.")
+                        self._mem_wait_logged = True
+                    QTimer.singleShot(30_000, self._health_tick)
+                    return
+                else:
+                    self.activity.log(f"Memory {mb:.0f} MB > {g.memory_limit_mb} MB: saving the project and "
+                                      "restarting to free memory.")
+                    try:
+                        if self.project_path:
+                            self._save_project_to_path(self.project_path)
+                    except Exception as e:
+                        self.activity.log(f"WARN: could not save before restart: {e}")
+                    self._restart_self("high_memory", throttle_sec=600)
+                    if self._restarting:
+                        QTimer.singleShot(500, QApplication.instance().quit)
+                    return
+        except Exception as e:
+            self.activity.log(f"WARN: memory check failed: {e}")
+
+        # 2) Nightly database tidy-up (02:00-05:00, once a day, no parser running)
+        try:
+            now = datetime.now()
+            if g.nightly_maintenance and 2 <= now.hour < 5 and not busy and self.db_path \
+                    and os.path.isfile(self.db_path):
+                s = QSettings("BuoyTools", "DBViewer")
+                today = now.strftime("%Y-%m-%d")
+                if str(s.value("maintenance/last_date", "")) != today:
+                    s.setValue("maintenance/last_date", today)
+                    self._start_db_maintenance(self.db_path)
+        except Exception as e:
+            self.activity.log(f"WARN: nightly maintenance skipped: {e}")
+
+    def _start_db_maintenance(self, db_path: str):
+        """ANALYZE + PRAGMA optimize + WAL checkpoint on a worker thread (never blocks the window)."""
+        import threading
+
+        def work():
+            t0 = time.time()
+            try:
+                con = sqlite3.connect(db_path, timeout=60)
+                try:
+                    con.execute("PRAGMA busy_timeout=60000")
+                    con.execute("ANALYZE")
+                    con.execute("PRAGMA optimize")
+                    ck = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    con.commit()
+                finally:
+                    con.close()
+                msg = f"Nightly database tidy-up done in {time.time() - t0:.1f} s (ANALYZE, optimize, checkpoint {ck})."
+            except Exception as e:
+                msg = f"WARN: nightly database tidy-up failed: {e}"
+            logging.getLogger("BuoyApp").info(msg)
+            self._maint_result = msg
+
+        self.activity.log("Nightly database tidy-up started…")
+        threading.Thread(target=work, name="db-maintenance", daemon=True).start()
+
     def _maybe_sqlite_optimize(self):
         try:
             if not self.db_path or not os.path.isfile(self.db_path):
@@ -831,7 +944,10 @@ class MainWindow(QMainWindow):
         self.parsers_dock = QDockWidget("Email Parsers", self)
         self.parsers_dock.setObjectName("EmailParsersDock")
         self.parsers_dock.setAllowedAreas(Qt.DockWidgetArea.RightDockWidgetArea | Qt.DockWidgetArea.LeftDockWidgetArea)
-        self.parsers_dock.setWidget(EmailParsersDock(self.parser_mgr, self))
+        _pdock = EmailParsersDock(self.parser_mgr, self)
+        _pdock.export_requested.connect(self.export_parsers)
+        _pdock.import_requested.connect(self.import_parsers)
+        self.parsers_dock.setWidget(_pdock)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.parsers_dock)
 
         self.activity = ActivityBar(self)
@@ -854,6 +970,25 @@ class MainWindow(QMainWindow):
                 w.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
 
         self.setDockOptions(self.dockOptions() | QMainWindow.DockOption.AllowTabbedDocks | QMainWindow.DockOption.AnimatedDocks)
+
+        # The parsers panel never gets narrower than its controls need (they were cut off)
+        _pw = self.parsers_dock.widget()
+        _pw.setMinimumWidth(_pw.minimumSizeHint().width())
+
+        # Panels scale with the window: the parsers panel keeps its share of the width and the
+        # log its share of the height. Dragging a divider sets a new share (remembered).
+        _s = QSettings("BuoyTools", "DBViewer")
+        def _frac(key, default):
+            try:
+                v = float(_s.value(key, default))
+                return v if 0.05 <= v <= 0.8 else default
+            except (TypeError, ValueError):
+                return default
+        self._dock_fracs = {"parsers": _frac("layout/parsers_frac", 0.27), "log": _frac("layout/log_frac", 0.2)}
+        self._docks_applying = False
+        self._win_resizing = False
+        self.parsers_dock.installEventFilter(self)
+        self.log_dock.installEventFilter(self)
 
         try:
             w = self.parsers_dock.widget()
@@ -884,6 +1019,19 @@ class MainWindow(QMainWindow):
         act_save_as = QAction("Save Project &As…", self);
         act_save_as.triggered.connect(self.save_project_as)
         m_proj.addActions([act_new, act_open, act_save, act_save_as])
+
+        # Sharing between computers
+        m_proj.addSeparator()
+        act_exp_bundle = QAction("Export project bundle…", self)
+        act_exp_bundle.setToolTip("One file with the project, its database, parsers, lookups, charts and alerts")
+        act_exp_bundle.triggered.connect(self.export_project_bundle)
+        act_imp_bundle = QAction("Import project bundle…", self)
+        act_imp_bundle.triggered.connect(self.import_project_bundle)
+        act_exp_parsers = QAction("Export email parsers…", self)
+        act_exp_parsers.triggered.connect(self.export_parsers)
+        act_imp_parsers = QAction("Import email parsers…", self)
+        act_imp_parsers.triggered.connect(self.import_parsers)
+        m_proj.addActions([act_exp_bundle, act_imp_bundle, act_exp_parsers, act_imp_parsers])
 
         # User/Time settings
         m_proj.addSeparator()
@@ -1040,7 +1188,8 @@ class MainWindow(QMainWindow):
         elif self.project_path:
             name = os.path.basename(self.project_path)
         # Window title + toolbar label
-        self.setWindowTitle(f"HydraParse — {name}")
+        from utils.version import APP_NAME, APP_VERSION
+        self.setWindowTitle(f"{APP_NAME} {APP_VERSION} — {name}")
         if hasattr(self, "lbl_project"):
             self.lbl_project.setText(f"Project: {name}")
 
@@ -1226,6 +1375,7 @@ class MainWindow(QMainWindow):
         self._pending_alert_settings = {}
         self._pending_chart_settings = {}
         self._pending_summary_settings = {}
+        project_context.reset()
         self.parser_mgr.from_json({})
         self._update_status_db()
         self.db_selector_widget.refresh()
@@ -1264,7 +1414,12 @@ class MainWindow(QMainWindow):
             self._pending_alert_settings = dict(file_alerts or (proj.alerts or {}))
             self._pending_chart_settings = dict(proj.charts or {})
             self._pending_summary_settings = dict(proj.summary or {})
-            self.parser_mgr.from_json(proj.email_parsers or {})
+            project_context.load_from_project(proj.groups, proj.availability)
+            parsers_payload, relink_notes = project_bundle.relink_parsers(
+                proj.email_parsers or {}, proj_dir, proj.db_path)
+            for n in relink_notes:
+                self.activity.log(f"Parsers: {n}")
+            self.parser_mgr.from_json(parsers_payload or {})
 
             self.db_path = proj.db_path
             self.activity.log(f"Project DB (resolved from JSON): {repr(self.db_path)}")
@@ -1326,6 +1481,8 @@ class MainWindow(QMainWindow):
             email_parsers=email_parsers_payload,
             summary=summary,
             time=time_payload,
+            groups=self._collect_group_settings(),
+            availability=project_context.availability_payload(),
         )
         base = os.path.dirname(path)
         try:
@@ -1478,6 +1635,8 @@ class MainWindow(QMainWindow):
             self._update_status_db()
             self.db_selector_widget.refresh()
 
+            project_context.set_parser_folder_paths(
+                project_context.folder_paths_from_parsers_payload(self.parser_mgr.to_json()))
             pv = ProjectsView(self.db_path)
             self.projects_view = pv
             self.tabs_dock.setWidget(pv)
@@ -1528,42 +1687,13 @@ class MainWindow(QMainWindow):
                 progress.close()
             self.activity.stop()
 
-    # -------------- Email parser integration (dialog kept for dock use) --------------
-    def _open_email_parser_dialog(self):
-        base_dir = os.path.dirname(self.project_path) if self.project_path else os.path.dirname(__file__)
-        dlg = EmailParserDialog(self, default_db_dir=os.path.join(base_dir, "Logger_Data"))
-        if dlg.exec() == dlg.DialogCode.Accepted:
-            cfg = dlg.get_config()
-            proj_dir = _project_root(self.project_path) if self.project_path else os.path.dirname(__file__)
-            paths = _ensure_project_dirs(proj_dir)
-            cfg.state_dir = paths["state"]
-            if (getattr(cfg, "output_format", "db") in ("csv", "txt")) and not getattr(cfg, "output_dir", ""):
-                cfg.output_dir = paths["exports"]
-
-            from utils.Email_parser.email_parsers_dock import EmailParserManager as _EPM
-            name = _EPM._derive_name(cfg)
-
-            if cfg.output_format == "db":
-                if not cfg.db_path:
-                    QMessageBox.warning(self, "Email Parser", "Please choose a DB path for this parser.")
-                    return
-                try:
-                    os.makedirs(os.path.dirname(os.path.abspath(cfg.db_path)), exist_ok=True)
-                except Exception as e:
-                    QMessageBox.critical(self, "Email Parser", f"Cannot create DB folder:\n{e}")
-                    return
-            if not (cfg.folder_paths or []):
-                QMessageBox.warning(self, "Email Parser", "Please choose at least one Outlook folder.")
-                return
-
-            self.parser_mgr.add_parser(cfg, name=name)
-            self.activity.log(f"Added parser → {cfg.output_format.upper()}: {cfg.db_path if cfg.output_format=='db' else cfg.output_dir} | mailbox: {cfg.mailbox}")
-
-            dock = getattr(self, "parsers_dock", None)
-            if dock:
-                widget = dock.widget()
-                if hasattr(widget, "reload"):
-                    widget.reload()
+    def _on_parser_settings_changed(self):
+        """A run switched a one-shot parser option off: keep the project file in step."""
+        if getattr(self, "project_path", None):
+            try:
+                self._save_project_to_path(self.project_path)
+            except Exception as e:
+                logging.getLogger("BuoyApp").warning("Could not save project after parser run: %s", e)
 
     def _on_parser_refresh_request(self, db_path: str, force: bool):
         try:
@@ -1705,16 +1835,181 @@ class MainWindow(QMainWindow):
                     pass
         return result
 
-    def _apply_chart_settings_to_tabs(self, data: Optional[Dict[str, Any]]):
-        if not data or not self.projects_view:
+    def _collect_group_settings(self) -> Dict[str, Any]:
+        try:
+            if self.projects_view and hasattr(self.projects_view, "export_group_state"):
+                return self.projects_view.export_group_state()
+        except Exception:
+            pass
+        return project_context.groups_payload()
+
+    # -------------- Sharing between computers --------------
+    def _project_obj_for_bundle(self) -> Dict[str, Any]:
+        tc = get_config()
+        proj = ProjectData(
+            db_path=self.db_path,
+            alerts=self._collect_alert_settings_from_tabs() or self._pending_alert_settings,
+            charts=self._collect_chart_settings_from_tabs() or self._pending_chart_settings,
+            email_parsers=self.parser_mgr.to_json(),
+            summary=self._collect_summary_settings() or self._pending_summary_settings,
+            time={"tz_name": tc.tz_name, "dayfirst": tc.dayfirst, "assume_naive_is_local": tc.assume_naive_is_local},
+            groups=self._collect_group_settings(),
+            availability=project_context.availability_payload(),
+        )
+        base = os.path.dirname(self.project_path) if self.project_path else os.path.dirname(self.db_path or ".")
+        return proj.to_json_obj(base)
+
+    def export_project_bundle(self):
+        from utils.sharing_dialogs import ExportBundleDialog
+        if not self.project_path:
+            QMessageBox.information(self, "Export project bundle", "Save the project first (Project → Save Project As…).")
             return
-        for tname, page in self.projects_view.iter_tables():
-            payload = data.get(tname)
-            if payload and hasattr(page, "import_charts_settings"):
-                try:
-                    page.import_charts_settings(payload)
-                except Exception:
-                    pass
+        self.save_project()
+        dlg = ExportBundleDialog(self.db_path or "", self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        name = os.path.basename(self.project_path)
+        stem = name[:-len("." + PROJECT_EXT)] if name.endswith("." + PROJECT_EXT) else os.path.splitext(name)[0]
+        default = os.path.join(os.path.dirname(self.project_path), "exports",
+                               f"{stem}_{datetime.now():%Y%m%d}{project_bundle.PROJECT_EXT}")
+        dest, _ = QFileDialog.getSaveFileName(self, "Save project bundle", default,
+                                              f"HydraParse project (*{project_bundle.PROJECT_EXT})")
+        if not dest:
+            return
+        if not dest.lower().endswith(project_bundle.PROJECT_EXT):
+            dest += project_bundle.PROJECT_EXT
+        prog = QProgressDialog("Preparing…", None, 0, 0, self)
+        prog.setWindowTitle("Export project bundle")
+        prog.setWindowModality(Qt.WindowModality.WindowModal)
+        prog.show()
+        QApplication.processEvents()
+
+        def say(msg: str):
+            prog.setLabelText(msg)
+            self.activity.log(f"Bundle: {msg}")
+            QApplication.processEvents()
+
+        try:
+            notes = project_bundle.export_project_bundle(
+                dest, project_obj=self._project_obj_for_bundle(), project_file_name=name,
+                project_dir=os.path.dirname(self.project_path), db_path=self.db_path or "",
+                include_db=dlg.chk_db.isChecked(), include_state=dlg.chk_state.isChecked(),
+                include_secrets=dlg.chk_secrets.isChecked(), progress=say)
+        except Exception as e:
+            prog.close()
+            QMessageBox.critical(self, "Export project bundle", f"Export failed:\n{e}")
+            self.activity.log(f"ERROR exporting bundle: {e}")
+            return
+        prog.close()
+        size = os.path.getsize(dest) / 1e6
+        self.activity.log(f"Project bundle written: {dest} ({size:.1f} MB)")
+        QMessageBox.information(self, "Export project bundle",
+                                f"Written ({size:.1f} MB):\n{dest}" + ("\n\nNotes:\n• " + "\n• ".join(notes) if notes else ""))
+
+    def import_project_bundle(self):
+        from utils.sharing_dialogs import ImportBundleDialog
+        src, _ = QFileDialog.getOpenFileName(self, "Open project bundle", "",
+                                             f"HydraParse project (*{project_bundle.PROJECT_EXT});;All files (*)")
+        if not src:
+            return
+        try:
+            man = project_bundle.read_manifest(src)
+            if man.get("kind") != project_bundle.PROJECT_KIND:
+                raise ValueError("This file is not a HydraParse project bundle.")
+        except Exception as e:
+            QMessageBox.critical(self, "Import project bundle", f"Cannot read the bundle:\n{e}")
+            return
+        stem = os.path.splitext(os.path.basename(src))[0]
+        default = os.path.join(os.path.expanduser("~"), "Documents", "HydraParse projects", stem)
+        dlg = ImportBundleDialog(man, default, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            pfile, notes = project_bundle.import_project_bundle(src, dlg.dest_dir(), auto_run=dlg.chk_auto.isChecked())
+        except Exception as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Import project bundle", f"Import failed:\n{e}")
+            return
+        QApplication.restoreOverrideCursor()
+        self.activity.log(f"Project bundle unpacked to {os.path.dirname(pfile)}")
+        QMessageBox.information(self, "Import project bundle",
+                                f"Unpacked to:\n{os.path.dirname(pfile)}" + ("\n\nNotes:\n• " + "\n• ".join(notes) if notes else ""))
+        if dlg.chk_open.isChecked():
+            self._load_project_from_path(pfile)
+
+    def export_parsers(self):
+        from utils.sharing_dialogs import ExportParsersDialog
+        payload = self.parser_mgr.to_json()
+        parsers = payload.get("parsers") or []
+        if not parsers:
+            QMessageBox.information(self, "Export email parsers", "This project has no email parsers.")
+            return
+        dlg = ExportParsersDialog(parsers, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.checked_indices():
+            return
+        base = os.path.dirname(self.project_path) if self.project_path else os.path.expanduser("~")
+        default = os.path.join(base, f"email_parsers_{datetime.now():%Y%m%d}{project_bundle.PARSERS_EXT}")
+        dest, _ = QFileDialog.getSaveFileName(self, "Save email parsers", default,
+                                              f"HydraParse parsers (*{project_bundle.PARSERS_EXT})")
+        if not dest:
+            return
+        if not dest.lower().endswith(project_bundle.PARSERS_EXT):
+            dest += project_bundle.PARSERS_EXT
+        try:
+            notes = project_bundle.export_parsers(dest, payload, indices=dlg.checked_indices(),
+                                                  include_secrets=dlg.chk_secrets.isChecked())
+        except Exception as e:
+            QMessageBox.critical(self, "Export email parsers", f"Export failed:\n{e}")
+            return
+        self.activity.log(f"Email parsers exported: {dest}")
+        QMessageBox.information(self, "Export email parsers",
+                                f"Written:\n{dest}" + ("\n\nNotes:\n• " + "\n• ".join(notes) if notes else ""))
+
+    def import_parsers(self):
+        from utils.sharing_dialogs import ImportParsersDialog
+        from utils.Email_parser.email_parser_core import EmailParserConfig as _Core
+        if not self.project_path or not self.db_path:
+            QMessageBox.information(self, "Import email parsers",
+                                    "Open (or create and save) the project and its database first; "
+                                    "the imported parsers will write to that database.")
+            return
+        src, _ = QFileDialog.getOpenFileName(self, "Open email parsers", os.path.dirname(self.project_path),
+                                             f"HydraParse parsers (*{project_bundle.PARSERS_EXT});;All files (*)")
+        if not src:
+            return
+        try:
+            man, parsers = project_bundle.read_parser_package(src)
+        except Exception as e:
+            QMessageBox.critical(self, "Import email parsers", f"Cannot read the file:\n{e}")
+            return
+        lookups_dir = os.path.join(os.path.dirname(self.project_path), "lookups")
+        dlg = ImportParsersDialog(man, parsers, self.db_path, lookups_dir, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.checked_indices():
+            return
+        try:
+            new, notes = project_bundle.import_parsers(
+                src, lookups_dir=lookups_dir, db_path=self.db_path,
+                existing_names=[p.name for p in self.parser_mgr.parsers()],
+                indices=dlg.checked_indices(), auto_run=dlg.chk_auto.isChecked())
+            for p in new:
+                self.parser_mgr.add_parser(_Core.from_dict(p["core"]), name=p["name"])
+                self.parser_mgr.set_refresh_tabs(len(self.parser_mgr.parsers()) - 1, bool(p.get("refresh_tabs")))
+        except Exception as e:
+            QMessageBox.critical(self, "Import email parsers", f"Import failed:\n{e}")
+            return
+        w = self.parsers_dock.widget() if getattr(self, "parsers_dock", None) else None
+        if w is not None and hasattr(w, "reload"):
+            w.reload()
+        self.save_project()
+        project_context.set_parser_folder_paths(
+            project_context.folder_paths_from_parsers_payload(self.parser_mgr.to_json()))
+        self.activity.log(f"Imported {len(new)} email parser(s) from {src}")
+        QMessageBox.information(self, "Import email parsers",
+                                f"Added {len(new)} parser(s): " + ", ".join(p['name'] for p in new)
+                                + ("\n\nNotes:\n• " + "\n• ".join(notes) if notes else "")
+                                + ("" if dlg.chk_auto.isChecked() else "\n\nThey are not set to auto-run: "
+                                   "press Run on each to test it, then tick Auto."))
 
     def _update_status_db(self):
         self.status_db.setText(f"DB: {os.path.basename(self.db_path) if self.db_path else '(none)'}")
@@ -1727,6 +2022,62 @@ class MainWindow(QMainWindow):
 
     def _confirm_discard(self) -> bool:
         return True
+
+    # -------------- Panels scale with the window --------------
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if hasattr(self, "_dock_fracs"):
+            self._win_resizing = True
+            QTimer.singleShot(0, self._apply_dock_fracs)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if hasattr(self, "_dock_fracs"):
+            self._win_resizing = True
+            QTimer.singleShot(0, self._apply_dock_fracs)
+
+    def _apply_dock_fracs(self):
+        self._docks_applying = True
+        try:
+            W, H = max(1, self.width()), max(1, self.height())
+            pd = self.parsers_dock
+            if pd.isVisible() and not pd.isFloating():
+                mn = pd.widget().minimumWidth() + 12
+                w = int(min(max(W * self._dock_fracs["parsers"], mn), W * 0.6))
+                self.resizeDocks([pd], [w], Qt.Orientation.Horizontal)
+                # the Projects / Database panels (left) take the rest of the width
+                left = [d for d in (self.tabs_dock, self.dbsel_dock)
+                        if d.isVisible() and not d.isFloating()
+                        and self.dockWidgetArea(d) == Qt.DockWidgetArea.LeftDockWidgetArea]
+                if left and self.dockWidgetArea(pd) == Qt.DockWidgetArea.RightDockWidgetArea:
+                    self.resizeDocks(left[:1], [max(200, W - w - 24)], Qt.Orientation.Horizontal)
+            ld = self.log_dock
+            if ld.isVisible() and not ld.isFloating():
+                h = int(min(max(H * self._dock_fracs["log"], 110), H * 0.5))
+                self.resizeDocks([ld], [h], Qt.Orientation.Vertical)
+        except Exception:
+            pass
+        finally:
+            def _done():
+                self._docks_applying = False
+                self._win_resizing = False
+            QTimer.singleShot(0, _done)
+
+    def eventFilter(self, obj, ev):
+        # a divider dragged by the user: remember the panel's new share of the window
+        if ev.type() == QEvent.Type.Resize and hasattr(self, "_dock_fracs") \
+                and not self._docks_applying and not self._win_resizing and self.isVisible() \
+                and bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton):
+            try:
+                if obj is self.parsers_dock and not obj.isFloating():
+                    self._dock_fracs["parsers"] = obj.width() / max(1, self.width())
+                    QSettings("BuoyTools", "DBViewer").setValue("layout/parsers_frac", self._dock_fracs["parsers"])
+                elif obj is self.log_dock and not obj.isFloating():
+                    self._dock_fracs["log"] = obj.height() / max(1, self.height())
+                    QSettings("BuoyTools", "DBViewer").setValue("layout/log_frac", self._dock_fracs["log"])
+            except Exception:
+                pass
+        return super().eventFilter(obj, ev)
 
     def closeEvent(self, event):
         try:
@@ -1811,7 +2162,77 @@ def _install_quit_logger():
 
 
 # ========================= App bootstrap =========================
+def _selftest() -> int:
+    """`HydraParse.exe --selftest`: check the installed app (modules, assets, Outlook COM,
+    time zones) without opening a project. Writes %TEMP%\\hydraparse_selftest.txt."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ.setdefault("QT_QPA_FONTDIR", os.path.join(os.environ.get("WINDIR", "C:\\Windows"), "Fonts"))
+    lines, ok = [], True
+
+    def step(name, fn):
+        nonlocal ok
+        try:
+            r = fn()
+            lines.append(f"OK    {name}" + (f": {r}" if r else ""))
+        except Exception as e:
+            ok = False
+            lines.append(f"FAIL  {name}: {type(e).__name__}: {e}")
+
+    from utils.version import APP_NAME, APP_VERSION
+    lines.append(f"{APP_NAME} {APP_VERSION} self-test ({'installed build' if getattr(sys, 'frozen', False) else 'source'})")
+    app = QApplication.instance() or QApplication(sys.argv)
+    def _assets():
+        missing = [p for p in ("icons/app_icon.ico", "icons/check.svg", "splash/splash.png",
+                               "styles/dark.qss", "styles/light.qss")
+                   if not os.path.exists(_asset_path(*p.split("/")))]
+        if missing:
+            raise FileNotFoundError("missing " + ", ".join(missing))
+        return "all present"
+    step("assets", _assets)
+    step("data modules", lambda: [importlib.import_module(m) for m in ("numpy", "pandas", "matplotlib")] and "")
+    step("charts backend", lambda: importlib.import_module("matplotlib.backends.backend_qtagg") and "")
+    step("project view", lambda: importlib.import_module("Create_tabs") and "")
+    step("email parser", lambda: importlib.import_module("utils.Email_parser.email_parser_core") and "")
+    step("Outlook COM (pywin32)", lambda: importlib.import_module("win32com.client") and "")
+    step("map projections (pyproj)", lambda: importlib.import_module("pyproj").__version__)
+
+    def _gis():
+        importlib.import_module("utils.local_gis_viewer")
+        import cartopy.crs as ccrs
+        from shapely.geometry import Point
+        import geopandas as gpd
+        g = gpd.GeoSeries([Point(3.8, 52.7)], crs="EPSG:4326").to_crs(ccrs.Mercator().proj4_init)
+        return f"geopandas {gpd.__version__}, point -> {g.iloc[0].x:.0f} m"
+    step("maps (geopandas / cartopy / shapely)", _gis)
+
+    def _tz():
+        from zoneinfo import ZoneInfo
+        from datetime import datetime as _d
+        return _d(2026, 7, 1, 12, tzinfo=ZoneInfo("Europe/Amsterdam")).strftime("%z")
+    step("time zones", _tz)
+
+    def _pages():
+        from utils.export_monitor import ExportMonitorPage
+        ExportMonitorPage().deleteLater()
+        return ""
+    step("TXT exports page", _pages)
+    lines.append("RESULT: " + ("PASS" if ok else "FAIL"))
+    out = os.path.join(tempfile.gettempdir(), "hydraparse_selftest.txt")
+    try:
+        with open(out, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except Exception:
+        pass
+    try:
+        print("\n".join(lines))
+    except Exception:
+        pass
+    return 0 if ok else 1
+
+
 def main():
+    if "--selftest" in sys.argv:
+        sys.exit(_selftest())
     QCoreApplication.setOrganizationName("BuoyTools")
     QCoreApplication.setApplicationName("DBViewer")
 

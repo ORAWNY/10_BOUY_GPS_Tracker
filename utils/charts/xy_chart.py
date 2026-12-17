@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QFormLayout, QDialog, QHBoxLayout, QTabWidget,
     QLabel, QComboBox, QCheckBox, QLineEdit, QPushButton, QSpinBox,
     QDoubleSpinBox, QGroupBox, QColorDialog, QScrollArea, QDialogButtonBox,
-    QSizePolicy, QFrame, QToolButton, QApplication, QMessageBox
+    QFrame, QToolButton, QApplication, QMessageBox
 )
 
 # IMPORTANT: import from the package so @register writes into the shared REGISTRY
@@ -794,35 +794,6 @@ class XYRenderer(QWidget):
             return mdates.num2date(float(x_val)).strftime("%Y-%m-%d %H:%M:%S")
         except Exception:
             return str(x_val)
-
-    def _to_naive_datetime(self, s: pd.Series) -> pd.Series:
-        # Ensure datetime64 and remove tz (convert to UTC first to avoid shifts)
-        s2 = pd.to_datetime(s, errors="coerce", utc=True)
-        return s2.dt.tz_localize(None)
-
-    def _apply_nan_sentinels(self, s: pd.Series, sentinels: list) -> pd.Series:
-        if not sentinels:
-            return s
-        out = s.copy()
-        num_sents = {v for v in sentinels if isinstance(v, (int, float))}
-        if len(num_sents) > 0:
-            try:
-                out = pd.to_numeric(out, errors="ignore")
-                out = out.mask(out.isin(num_sents))
-            except Exception:
-                pass
-        str_sents = {str(v).lower() for v in sentinels if not isinstance(v, (int, float))}
-        if str_sents:
-            def _str_mask(val) -> bool:
-                try:
-                    return str(val).strip().lower() in str_sents
-                except Exception:
-                    return False
-            out = out.mask(out.map(_str_mask))
-        return out
-
-    def _is_datetime(self, s: pd.Series) -> bool:
-        return pd.api.types.is_datetime64_any_dtype(s)
 
     def _apply_theme(self, theme: Dict[str, Any]):
         fig = self.canvas.figure

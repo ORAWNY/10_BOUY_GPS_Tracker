@@ -8,6 +8,7 @@ from . import gauge_chart  # noqa: F401
 from . import gis_chart  # noqa: F401
 from . import traffic_light  # noqa: F401
 from . import windrose_chart
+from . import availability_chart  # noqa: F401
 
 __all__ = [
     "ChartSpec",

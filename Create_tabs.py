@@ -6,7 +6,7 @@ import os, time, sqlite3, traceback
 
 
 from PyQt6.QtCore import Qt, QTime, QDateTime, QTimer, QDate, QPoint
-from PyQt6.QtGui import QTextCharFormat, QBrush, QColor, QIcon, QPixmap, QPainter, QPen
+from PyQt6.QtGui import QTextCharFormat, QBrush, QColor, QIcon, QPixmap, QPainter, QPen, QFont
 from PyQt6.QtWidgets import (
     QWidget, QLabel, QDateEdit, QSlider, QMessageBox,
     QScrollArea, QVBoxLayout, QTabWidget, QGroupBox, QGridLayout,
@@ -18,7 +18,6 @@ import uuid
 
 from utils.alerts.alerts_tab import AlertsTab
 from utils.alerts.evaluator import load_specs
-from utils.alerts.store import read_last_status
 from utils.chart_board import ChartBoard
 
 # Import alert sub-modules so their @register decorators run and REGISTRY is populated.
@@ -26,34 +25,11 @@ from utils.chart_board import ChartBoard
 # happens even if only Create_tabs is imported directly.
 from utils.alerts import distance_alert, threshold_alert, stale_alert, REGISTRY  # noqa: F401
 
-from utils.time_settings import local_zone, offset_label, parse_series_to_local_naive
+from utils.time_settings import local_zone, parse_series_to_local_naive
+from utils.constants import is_project_table, is_battery_column, find_latlon_columns
+from utils import availability as _av
+from utils import project_context
 
-
-
-
-def _clean_db_path(p) -> str:
-    """Make sure the DB path is a clean, normal Windows path."""
-    if not isinstance(p, (str, os.PathLike)):
-        p = str(p)
-    p = os.fspath(p)
-    # strip wrapping quotes/whitespace and normalize separators
-    p = p.strip().strip('"').strip("'")
-    p = os.path.normpath(p)
-    return p
-
-def _connect_db(db_path: str, *, ro: bool = False) -> sqlite3.Connection:
-    """Open SQLite robustly; try URI fallback on Windows if needed."""
-    p = _clean_db_path(db_path)
-    try:
-        if ro:
-            # explicit read-only prevents accidental file creation
-            return sqlite3.connect(f"file:{p}?mode=ro", uri=True)
-        return sqlite3.connect(p)
-    except OSError as e:
-        # Errno 22: try a simpler URI open as a fallback
-        if getattr(e, "errno", None) == 22:
-            return sqlite3.connect(f"file:{p}", uri=True)
-        raise
 
 
 
@@ -65,6 +41,43 @@ def _make_summary_page(parent, db_path: str, alerts_provider):
     except Exception as e:
         print(f"[SummaryPage] falling back to SummaryTab: {e!r}")
         return SummaryTab(db_path)
+
+
+# ---- memory window: project pages keep only the most recent data in memory -------------------
+_WINDOW_PREF_COLS = ["received_time", "timestamp", "datetime", "time", "date"]
+_ISO_PREFIX = __import__("re").compile(r"^\d{4}-\d{2}-\d{2}")
+FULL_RELOAD_EVERY_S = 6 * 3600     # incremental refresh in between
+
+
+def memory_days() -> int:
+    """Days of data a project page keeps in memory (0 = all). Settings > Data."""
+    try:
+        from PyQt6.QtCore import QSettings
+        v = int(QSettings("BuoyTools", "DBViewer").value("data/memory_days", 90))
+        return max(0, v)
+    except Exception:
+        return 90
+
+
+def _window_column(conn: sqlite3.Connection, table: str) -> Optional[str]:
+    """The time column a window query can use: a preferred name whose stored values are ISO
+    (yyyy-mm-dd …), so text comparison is time order. None = load everything."""
+    try:
+        cols = {r[1].lower(): r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')}
+        for n in _WINDOW_PREF_COLS:
+            c = cols.get(n)
+            if not c:
+                continue
+            vals = [r[0] for r in conn.execute(
+                f'SELECT "{c}" FROM "{table}" WHERE "{c}" IS NOT NULL ORDER BY rowid DESC LIMIT 3')]
+            vals += [r[0] for r in conn.execute(
+                f'SELECT "{c}" FROM "{table}" WHERE "{c}" IS NOT NULL ORDER BY rowid ASC LIMIT 3')]
+            if vals and all(_ISO_PREFIX.match(str(v)) for v in vals):
+                return c
+            return None   # the column the page will use is not ISO: no window
+    except Exception:
+        return None
+    return None
 
 
 def _connect_sqlite_robust(db_path: str, retries: int = 5, base_sleep: float = 0.2) -> sqlite3.Connection:
@@ -96,10 +109,17 @@ def _connect_sqlite_robust(db_path: str, retries: int = 5, base_sleep: float = 0
 def _local_tzinfo():
     return local_zone()
 
-def _utc_offset_label() -> str:
-    return offset_label()
-
 # -------- Overlay panel (semi-invisible arrows + center “＋”) ----------
+_AVAIL_CSS = {"green": "#2f9e44", "amber": "#f59f00", "red": "#e03131", "unknown": "#868e96"}
+
+
+def _avail_pill_css(a) -> str:
+    """Availability label as a filled traffic-light pill (green >= 85 %, amber >= 75 %, red below)."""
+    lvl = _av.level_for_pct(a.pct if a else None)
+    return (f"font-weight:600; background:{_av.LEVEL_FILL[lvl]}; color:{_av.LEVEL_TEXT[lvl]};"
+            " border-radius:4px; padding:1px 6px;")
+
+
 class _BoardOverlay(QWidget):
     """
     Edge hover controls to add/move panels on a ChartBoard.
@@ -268,7 +288,7 @@ def _list_user_tables(db_path: str) -> list[str]:
                 "SELECT name FROM sqlite_master "
                 "WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
             )
-            return [r[0] for r in cur.fetchall()]
+            return [r[0] for r in cur.fetchall() if is_project_table(r[0])]
     except Exception:
         return []
 
@@ -302,9 +322,23 @@ class TableTab(QWidget):
 
         self.overview_board: ChartBoard | None = None
         self.charts_board: ChartBoard | None = None
+        self.ov_avail_val: QLabel | None = None
+        self._avail_labels: list[QLabel] = []
+        self._avail_overview_at = 0.0
         self.extra_tabs: list[tuple[str, ChartBoard]] = []
 
         self.timer: QTimer | None = None
+
+        # Memory window (see memory_days): only recent rows live in self.df; full-history timestamps
+        # (for availability / first-data labels) are kept separately as one datetime column.
+        days = memory_days()
+        self._loaded_since: Optional[pd.Timestamp] = (
+            pd.Timestamp.now().normalize() - pd.Timedelta(days=days) if days else None)
+        self._windowed = False
+        self._user_extended = False
+        self._hist_times: Optional[pd.Series] = None
+        self._last_full_reload = time.time()
+        self._last_trim = time.time()
 
         self.df = self.load_data()
         self.datetime_col: str | None = None
@@ -357,7 +391,7 @@ class TableTab(QWidget):
 
         cols = list(self.df.columns)
         lower = {c.lower(): c for c in cols}
-        preferred_names = ["timestamp", "received_time", "datetime", "time", "date"]
+        preferred_names = ["received_time", "timestamp", "datetime", "time", "date"]
         preferred = [lower[n] for n in preferred_names if n in lower]
 
         # Build trial order: preferred first, then already-datetime dtypes, then the rest.
@@ -372,7 +406,21 @@ class TableTab(QWidget):
         best_is_preferred = False
         pref_set = set(preferred)
 
+        # Fast path: a preferred column (e.g. received_time) that parses for most rows wins
+        # outright. Parsing every other column as dates took ~4 s per table on each refresh.
+        n_rows = len(self.df)
+        for c in preferred:
+            s = self.df[c]
+            parsed = s if pd.api.types.is_datetime64_any_dtype(s) else parse_series_to_local_naive(s)
+            ok = int(pd.Series(parsed).notna().sum())
+            if n_rows and ok >= 0.5 * n_rows:
+                return c, pd.to_datetime(parsed, errors="coerce")
+            if ok > best_ok:
+                best_ok, best_col, best_series, best_is_preferred = ok, c, parsed, True
+
         for c in trial:
+            if c in pref_set:
+                continue
             s = self.df[c]
             parsed = s if pd.api.types.is_datetime64_any_dtype(s) else parse_series_to_local_naive(s)
             ok = int(pd.Series(parsed).notna().sum())
@@ -396,14 +444,81 @@ class TableTab(QWidget):
         return best_col, best_series
 
     def load_data(self) -> pd.DataFrame:
+        """Rows since self._loaded_since (all rows when there is no usable time column, the window is
+        off, or the window holds no rows). Never shows a dialog: unattended runs must not block."""
+        since = getattr(self, "_loaded_since", None)
         try:
             conn = _connect_sqlite_robust(self.db_path)
-            df = pd.read_sql_query(f'SELECT * FROM "{self.table_name}"', conn)
-            conn.close()
+            try:
+                df = None
+                self._windowed = False
+                col = _window_column(conn, self.table_name) if since is not None else None
+                if col:
+                    df = pd.read_sql_query(f'SELECT * FROM "{self.table_name}" WHERE "{col}" >= ?', conn,
+                                           params=[since.strftime("%Y-%m-%d %H:%M:%S")])
+                    if len(df) >= 2:
+                        self._windowed = True
+                    else:
+                        df = None          # nothing recent (e.g. a retired buoy): show all it has
+                if df is None:
+                    df = pd.read_sql_query(f'SELECT * FROM "{self.table_name}"', conn)
+            finally:
+                conn.close()
             return df
         except Exception as e:
-            QMessageBox.critical(self, "DB Error", f"Failed to load table {self.table_name}:\n{e}")
+            print(f"[TableTab] could not load {self.table_name}: {e!r}")
             return pd.DataFrame()
+
+    def _history_times(self) -> pd.Series:
+        """Every timestamp of the table (not just the in-memory window), cached; one column only."""
+        if self._hist_times is None:
+            ts = pd.Series(dtype="datetime64[ns]")
+            if self.datetime_col and self.datetime_col in self.df.columns:
+                ts = self.df[self.datetime_col].dropna()
+            if self._windowed and self._src_datetime_col:
+                try:
+                    with _connect_sqlite_robust(self.db_path) as conn:
+                        raw = pd.read_sql_query(f'SELECT "{self._src_datetime_col}" AS t FROM "{self.table_name}"',
+                                                conn)["t"]
+                    ts = pd.Series(parse_series_to_local_naive(raw)).dropna()
+                except Exception:
+                    pass
+            self._hist_times = ts.sort_values().reset_index(drop=True)
+        return self._hist_times
+
+    def refresh_incremental(self) -> None:
+        """After a parser run: add only the new rows (cheap). A full (windowed) reload every few hours
+        keeps the page in step with any other change and slides the window forward."""
+        if (time.time() - self._last_full_reload > FULL_RELOAD_EVERY_S or not self._src_datetime_col
+                or self._last_loaded_dt is None or self.df is None or self.df.empty):
+            self.reload_df_light()
+            return
+        self.ingest_new_rows()
+
+    def _trim_window(self) -> None:
+        """Drop in-memory rows older than the window (at most hourly; not after the user picked older dates)."""
+        days = memory_days()
+        if not self._windowed or self._user_extended or not days or time.time() - self._last_trim < 3600:
+            return
+        self._last_trim = time.time()
+        cut = pd.Timestamp.now().normalize() - pd.Timedelta(days=days)
+        if self.datetime_col in self.df.columns:
+            col = self.df[self.datetime_col]
+            if col.notna().any() and col.min() < cut - pd.Timedelta(days=1):
+                self.df = self.df[col.isna() | (col >= cut)].reset_index(drop=True)
+                self._loaded_since = cut
+
+    def _extend_window_to(self, start) -> None:
+        """The user picked a start date before the loaded window: load from there."""
+        try:
+            start = pd.Timestamp(start)
+        except Exception:
+            return
+        if self._loaded_since is None or not self._windowed or start >= self._loaded_since:
+            return
+        self._loaded_since = start.normalize() - pd.Timedelta(days=1)
+        self._user_extended = True
+        self.reload_df_light()
 
     # NEW: Incremental ingest of ONLY new rows (fast + avoids reloading old data)
     def ingest_new_rows(self) -> bool:
@@ -446,6 +561,9 @@ class TableTab(QWidget):
             mx = self.df["__dt_iso"].dropna() if "__dt_iso" in self.df.columns else pd.Series(dtype="datetime64[ns]")
             if not mx.empty:
                 self._last_loaded_dt = pd.Timestamp(mx.max())
+            if self._hist_times is not None and "__dt_iso" in df_new.columns:
+                self._hist_times = pd.concat([self._hist_times, df_new["__dt_iso"].dropna()], ignore_index=True)
+            self._trim_window()
         except Exception:
             return False
 
@@ -493,6 +611,16 @@ class TableTab(QWidget):
         dates.addWidget(QLabel("Time since last email/avg:"), 1, 2);
         dates.addWidget(self.ov_since_val, 1, 3)
 
+        self.ov_avail_val = QLabel("—")
+        dates.addWidget(QLabel("Data availability (since start):"), 2, 0)
+        dates.addWidget(self.ov_avail_val, 2, 1)
+        btn_auto = QToolButton(overview_tab)
+        btn_auto.setText("Auto-build charts")
+        btn_auto.setToolTip("Add battery voltage, data availability and position charts to this overview "
+                            "(only when it is empty).")
+        btn_auto.clicked.connect(self._on_auto_build_clicked)
+        dates.addWidget(btn_auto, 2, 3, alignment=Qt.AlignmentFlag.AlignRight)
+
         overview_v.addLayout(dates)
 
         ov_container, self.overview_board, self._overview_overlay = self._build_board_with_overlay()
@@ -526,6 +654,7 @@ class TableTab(QWidget):
         self.update_time_labels()
         self._refresh_overview()
         self.shade_calendar_dates()
+        self._update_availability()
 
     def _build_board_with_overlay(self):
         container = QWidget()
@@ -607,24 +736,6 @@ class TableTab(QWidget):
         except Exception:
             if overlay: overlay.set_empty(True)
 
-    def _board_add_chart(self, board: ChartBoard | None):
-        if not board: return
-        if hasattr(board, "_add_chart_dialog"):
-            board._add_chart_dialog()
-        elif hasattr(board, "add_chart"):
-            board.add_chart()
-        else:
-            QMessageBox.information(self, "Add chart", "This board doesn't expose an add-chart API.")
-
-    def _board_add_row(self, board: ChartBoard | None, above: bool):
-        if not board: return
-        if hasattr(board, "_add_row_internal"):
-            board._add_row_internal()
-        elif hasattr(board, "add_row"):
-            board.add_row(position=("above" if above else "below"))
-        else:
-            self._board_add_chart(board)
-
     def _build_filters_widget(self, parent: QWidget):
         box = QGroupBox("Filters", parent)
         h = QHBoxLayout(box)
@@ -651,6 +762,12 @@ class TableTab(QWidget):
         h.addSpacing(12)
         h.addWidget(QLabel("End Date:", parent)); h.addWidget(self.end_date_edit)
         h.addWidget(QLabel("End Time:", parent)); h.addWidget(self.end_time_slider); h.addWidget(self.end_time_label)
+        h.addSpacing(12)
+        avail = QLabel("Availability: —", parent)
+        avail.setToolTip("Readings received / expected between the start and end above "
+                         "(from the first reading, up to now).")
+        h.addWidget(avail)
+        self._avail_labels.append(avail)
 
         self.start_date_edit.dateChanged.connect(self.on_date_time_changed)
         self.end_date_edit.dateChanged.connect(self.on_date_time_changed)
@@ -746,6 +863,11 @@ class TableTab(QWidget):
         Reload this table's DataFrame and refresh UI widgets/boards
         without tearing down/recreating the tab.
         """
+        days = memory_days()
+        if not self._user_extended:
+            self._loaded_since = pd.Timestamp.now().normalize() - pd.Timedelta(days=days) if days else None
+        self._last_full_reload = time.time()
+        self._hist_times = None
         try:
             new_df = self.load_data()
         except Exception:
@@ -769,6 +891,7 @@ class TableTab(QWidget):
             self.shade_calendar_dates()
         except Exception:
             pass
+        self._update_availability()
 
         # Refresh boards if present
         for b in (self.overview_board, self.charts_board):
@@ -847,7 +970,8 @@ class TableTab(QWidget):
 
         if not times.empty:
             try:
-                first_py = self._to_local_naive_dt(times.min())
+                hist = self._history_times() if self._windowed else times
+                first_py = self._to_local_naive_dt(hist.min() if not hist.empty else times.min())
                 last_py = self._to_local_naive_dt(times.max())
             except Exception:
                 # Fallback: treat as naive
@@ -875,6 +999,8 @@ class TableTab(QWidget):
 
             if self._alive(self.ov_since_val):
                 self.ov_since_val.setText(f"{self._format_timedelta(since_td)} / {self._format_timedelta(avg_td)}")
+            if time.time() - self._avail_overview_at > 60:
+                self._update_availability(window=False)
         else:
             self.ov_start_val.setText("—")
             self.ov_last_val.setText("—")
@@ -884,7 +1010,12 @@ class TableTab(QWidget):
     def on_date_time_changed(self):
         if not (self._alive(self.start_date_edit) and self._alive(self.end_date_edit)):
             return
+        try:
+            self._extend_window_to(self.get_datetime_from_widgets()[0])
+        except Exception:
+            pass
         self.update_time_labels()
+        self._update_availability(overview=False)
         for b in (self.charts_board, self.overview_board):
             if b:
                 try: b.refresh_all()
@@ -894,6 +1025,7 @@ class TableTab(QWidget):
         if not (self._alive(self.start_time_slider) and self._alive(self.end_time_slider)):
             return
         self.update_time_labels()
+        self._update_availability(overview=False)
         for b in (self.charts_board, self.overview_board):
             if b:
                 try: b.refresh_all()
@@ -961,6 +1093,88 @@ class TableTab(QWidget):
             except Exception:
                 break
             current_date += datetime.timedelta(days=1)
+
+    # ---------------- Data availability ----------------
+    def availability(self, start=None, end=None):
+        """utils.availability.Availability for [start, end] (None = since the first reading / up to now)."""
+        if self.df is None or self.df.empty or not self.datetime_col or self.datetime_col not in self.df.columns:
+            return None
+        ts = self._history_times()
+        iv, src = _av.interval_for(self.table_name, ts)
+        return _av.compute(ts, start=start, end=end, interval_s=iv, interval_source=src)
+
+    def _update_availability(self, overview: bool = True, window: bool = True):
+        try:
+            if window:
+                labels = [l for l in self._avail_labels if self._alive(l)]
+                self._avail_labels = labels
+                if labels:
+                    s, e = self.get_datetime_from_widgets()
+                    a = self.availability(s, e)
+                    for l in labels:
+                        l.setText(f"Availability: {a.text()}" if a else "Availability: —")
+                        l.setToolTip(a.tooltip() if a else "Not enough data to work out the expected interval.")
+                        l.setStyleSheet(_avail_pill_css(a))
+            if overview and self._alive(self.ov_avail_val):
+                a = self.availability()
+                self._avail_overview_at = time.time()
+                self.ov_avail_val.setText(
+                    f"{a.text()}  ({a.received:,}/{a.expected:,}, every {_av.fmt_interval(a.interval_s)})" if a else "—")
+                self.ov_avail_val.setToolTip(a.tooltip() if a else "")
+                self.ov_avail_val.setStyleSheet(_avail_pill_css(a))
+        except Exception:
+            pass
+
+    # ---------------- Auto-build charts ----------------
+    def auto_build_charts(self) -> bool:
+        """Fill an EMPTY Project overview with battery, availability and position charts. True if built."""
+        board = self.overview_board
+        if board is None or board.has_charts():
+            return False
+        from utils.charts import ChartSpec, REGISTRY
+        cols = list(self.df.columns)
+        meta = {"id", "subject", "sender", "received_time", "__dt_iso"}
+        row1 = []
+        batt = [c for c in cols if is_battery_column(c) and c.lower() not in meta]
+        if batt and "__dt_iso" in cols and "XY" in REGISTRY:
+            p = REGISTRY["XY"].default_payload(cols, lambda: self.df)
+            base = dict(p["series"][0])
+            p["title"] = "Battery voltages"
+            p["x_col"] = "__dt_iso"
+            p["series"] = [dict(base, y_col=c, label=c) for c in batt]
+            p["y_left_label"] = "V"
+            p["nan_sentinels"] = [0.0, 9999.0, -9999.0]
+            row1.append(ChartSpec(id=str(uuid.uuid4()), chart_kind="XY", title="Battery voltages", payload=p))
+        if "Availability" in REGISTRY:
+            p = REGISTRY["Availability"].default_payload(cols, lambda: self.df)
+            row1.append(ChartSpec(id=str(uuid.uuid4()), chart_kind="Availability", title="Data availability",
+                                  payload=p))
+        board.add_specs_row(row1)
+        ll = find_latlon_columns(cols)
+        if ll and "GIS" in REGISTRY:
+            p = REGISTRY["GIS"].default_payload(cols, lambda: self.df)
+            p["lat_col"], p["lon_col"] = ll[0], ll[1]
+            p["title"] = "Position"
+            try:
+                lat = pd.to_numeric(self.df[ll[0]], errors="coerce").abs()
+                lat = lat[(lat > 0) & (lat < 9000)]
+                if not lat.empty and float(lat.median()) > 90:
+                    p["coord_input_format"] = "DM"      # NMEA ddmm.mmmm
+            except Exception:
+                pass
+            board.add_specs_row([ChartSpec(id=str(uuid.uuid4()), chart_kind="GIS", title="Position", payload=p)])
+        try:
+            self._sync_overlay_visibility(board, None, getattr(self, "_overview_overlay", None))
+        except Exception:
+            pass
+        return board.has_charts()
+
+    def _on_auto_build_clicked(self):
+        if self.overview_board is not None and self.overview_board.has_charts():
+            QMessageBox.information(self, "Auto-build charts",
+                                    "This overview already has charts. Remove them first to auto-build.")
+            return
+        self.auto_build_charts()
 
     # Persistence (per-tab boards)
     def export_charts_settings(self) -> dict:
@@ -1199,7 +1413,7 @@ class SummaryTab(QWidget):
         return box
 
     def _read_minimal_df(self, table_name: str) -> pd.DataFrame:
-        cand_dt  = ["timestamp", "received_time", "datetime", "time", "date"]
+        cand_dt  = ["received_time", "timestamp", "datetime", "time", "date"]
         cand_lat = ["lat", "latitude", "lat_dd", "lat_deg"]
         cand_lon = ["lon", "longitude", "long", "lon_dd", "lon_deg"]
 
@@ -1266,7 +1480,7 @@ class SummaryTab(QWidget):
 
     def _choose_best_datetime_column_for_df(self, df: pd.DataFrame) -> tuple[Optional[str], Optional[pd.Series]]:
         if df.empty: return None, None
-        preferred = ["timestamp", "received_time", "datetime", "time", "date"]
+        preferred = ["received_time", "timestamp", "datetime", "time", "date"]
         cols = list(df.columns)
         trial = []
         if cols: trial.append(cols[0])
@@ -1322,15 +1536,24 @@ class ProjectsView(QWidget):
         left_v.setContentsMargins(8, 8, 8, 8)
         left_v.setSpacing(6)
 
+        head_row = QHBoxLayout()
         header = QLabel("Projects", left_panel)
         header.setStyleSheet("font-weight: 600;")
-        left_v.addWidget(header)
+        head_row.addWidget(header)
+        head_row.addStretch(1)
+        self.btn_groups = QToolButton(left_panel)
+        self.btn_groups.setText("Groups…")
+        self.btn_groups.setToolTip("Projects are grouped by their Outlook folder (e.g. SEAI, Magnora). "
+                                   "Click to move a project to another group.")
+        self.btn_groups.clicked.connect(self._edit_groups)
+        head_row.addWidget(self.btn_groups)
+        left_v.addLayout(head_row)
 
         self.list = QListWidget(left_panel)
         self.list.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
         self.list.setUniformItemSizes(False)
         self.list.setWordWrap(True)
-        self.list.setAlternatingRowColors(True)
+        self.list.setAlternatingRowColors(False)   # section headers + groups read better without stripes
         self.list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.list.setTextElideMode(Qt.TextElideMode.ElideRight)
@@ -1359,6 +1582,8 @@ class ProjectsView(QWidget):
         self.list.setTextElideMode(Qt.TextElideMode.ElideNone)
 
         self.summary_page = None
+        self.group_pages: dict = {}
+        self._item_pages: dict = {}
 
         # ⬇️ Build pages now (after widgets exist)
         # in ProjectsView.__init__
@@ -1371,9 +1596,9 @@ class ProjectsView(QWidget):
                 f"ProjectsView initial build failed ({type(e).__name__}): {e}\n{tb}"
             ) from e
 
-        self.list.currentRowChanged.connect(self.pages.setCurrentIndex)
-        if self.list.count() > 0:
-            self.list.setCurrentRow(0)
+        self.list.currentRowChanged.connect(self._on_list_row)
+        self.list.itemClicked.connect(self._on_item_clicked)
+        self._select_first()
 
         self.setLayout(root)
 
@@ -1409,6 +1634,7 @@ class ProjectsView(QWidget):
                     tab.ingest_new_rows()
             except Exception:
                 pass
+        self._mark_groups_dirty()
 
         # Summary refresh (if supported)
         try:
@@ -1451,12 +1677,13 @@ class ProjectsView(QWidget):
         Reload data for all existing tabs/pages without rebuilding the UI.
         Keeps tab switching instant and avoids widget churn.
         """
-        # Per-table pages
+        # Per-table pages: only new rows (a full windowed reload every few hours, see refresh_incremental)
         for _name, tab in self.iter_tables():
             try:
-                tab.reload_df_light()
+                tab.refresh_incremental()
             except Exception:
                 pass
+        self._mark_groups_dirty()
 
         # Summary page (if it exposes a rebuild method)
         try:
@@ -1653,17 +1880,133 @@ class ProjectsView(QWidget):
         self._rebuild()
 
     def iter_tables(self):
+        """(table name, TableTab) for every project page (group pages are skipped)."""
         for i in range(1, self.pages.count()):
             w = self.pages.widget(i)
-            name = self.list.item(i).text() if i < self.list.count() else f"Table {i}"
-            yield name, w
+            if not isinstance(w, TableTab):
+                continue
+            yield w.table_name, w
+
+    def iter_group_pages(self):
+        for i in range(1, self.pages.count()):
+            w = self.pages.widget(i)
+            if type(w).__name__ == "GroupPage":
+                yield w.group, w
 
     def current_table_name(self) -> Optional[str]:
-        idx = self.list.currentRow()
-        if idx <= 0:
-            return None
-        item = self.list.item(idx)
-        return item.text() if item else None
+        w = self.pages.currentWidget()
+        return w.table_name if isinstance(w, TableTab) else None
+
+    def _select_first(self):
+        for i in range(self.list.count()):
+            if self._item_kind(self.list.item(i))[0] not in ("header", ""):
+                self.list.setCurrentRow(i)
+                return
+
+    def _mark_groups_dirty(self):
+        for _g, page in self.iter_group_pages():
+            try:
+                page.mark_dirty()
+            except Exception:
+                pass
+
+    def select_table(self, table: str):
+        """Open a project's own page (alerts, charts, data). It is shown as a temporary entry
+        under its group; selecting anything else removes the entry again."""
+        page = next((w for n, w in self.iter_tables() if n == table), None)
+        if page is None:
+            return
+        group = project_context.group_of(table, _list_user_tables(self.db_path))
+        self.list.blockSignals(True)
+        try:
+            self._drop_project_item()
+            row = next((i for i in range(self.list.count())
+                        if self._item_kind(self.list.item(i)) == ("group", group)), self.list.count() - 1)
+            from utils.group_page import short_name
+            it = QListWidgetItem(f"      ↳ {short_name(table, group)}")
+            it.setToolTip(f"{table} — click the group above to go back")
+            it.setData(self._ROLE_KIND, ("project", table))
+            self.list.insertItem(row + 1, it)
+            self._item_pages[("project", table)] = page
+            self.list.setCurrentRow(row + 1)
+        finally:
+            self.list.blockSignals(False)
+        self.pages.setCurrentWidget(page)
+        self._refresh_project_flags()
+
+    def auto_build_charts(self, tables: list[str]) -> tuple[int, int]:
+        """Auto-build overview charts on the given projects. Returns (built, already had charts)."""
+        built = skipped = 0
+        want = set(tables)
+        for name, tab in self.iter_tables():
+            if name not in want:
+                continue
+            if tab.overview_board is not None and tab.overview_board.has_charts():
+                skipped += 1
+                continue
+            try:
+                if tab.auto_build_charts():
+                    built += 1
+            except Exception:
+                pass
+        return built, skipped
+
+    def export_group_state(self) -> dict:
+        for g, page in self.iter_group_pages():
+            try:
+                project_context.set_page_state(g, page.export_state())
+            except Exception:
+                pass
+        return project_context.groups_payload()
+
+    def _edit_groups(self):
+        from utils.group_page import GroupEditorDialog
+        tables = _list_user_tables(self.db_path)
+        dlg = GroupEditorDialog(tables, self)
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        project_context.set_overrides(dlg.result_overrides())
+        self.rebuild_preserving()
+
+    def rebuild_preserving(self):
+        """Rebuild the list/pages (e.g. after a group change) keeping each project's charts and alerts."""
+        charts, alerts = {}, {}
+        for name, tab in self.iter_tables():
+            try:
+                charts[name] = tab.export_charts_settings()
+            except Exception:
+                pass
+            try:
+                if getattr(tab, "alerts_tab", None):
+                    alerts[name] = tab.alerts_tab.export_settings()
+            except Exception:
+                pass
+        self.export_group_state()
+        summary_state = None
+        try:
+            summary_state = self.summary_page.export_state() if self.summary_page else None
+        except Exception:
+            summary_state = None
+        current = self.current_table_name()
+        self._rebuild()
+        for name, tab in self.iter_tables():
+            try:
+                if name in alerts:
+                    tab.alerts_tab.import_settings(alerts[name])
+            except Exception:
+                pass
+            try:
+                if name in charts:
+                    tab.import_charts_settings(charts[name])
+            except Exception:
+                pass
+        try:
+            if summary_state and hasattr(self.summary_page, "import_state"):
+                self.summary_page.import_state(summary_state)
+        except Exception:
+            pass
+        if current:
+            self.select_table(current)
 
     def _resolve_count_flagged(self):
         """Return utils.alerts.store.count_flagged or a no-op fallback."""
@@ -1679,7 +2022,8 @@ class ProjectsView(QWidget):
         except Exception:
             return 0
 
-    def _flag_icon(self, red: bool) -> QIcon:
+    def _flag_icon(self, red) -> QIcon:
+        """Flag icon: True / 'red' = red, 'amber' = amber, anything else = grey (no issues)."""
         # draw a tiny flag (pole + triangle)
         pm = QPixmap(18, 14)
         pm.fill(Qt.GlobalColor.transparent)
@@ -1691,7 +2035,12 @@ class ProjectsView(QWidget):
         p.drawLine(3, 3, 3, 12)
 
         # flag triangle
-        color = QColor("#f03e3e" if red else "#adb5bd")
+        if red is True or red == "red":
+            color = QColor("#f03e3e")
+        elif red == "amber":
+            color = QColor("#f59f00")
+        else:
+            color = QColor("#adb5bd")
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(color)
         pts = [QPoint(4, 3), QPoint(13, 7), QPoint(4, 10)]
@@ -1699,6 +2048,70 @@ class ProjectsView(QWidget):
 
         p.end()
         return QIcon(pm)
+
+    # ------------------------------------------------------------------ list: sections
+    # Monitoring:  Summary, then one page per folder group (database tables).
+    # Production:  Summary of TXT exports, then one page per folder group with TXT exports.
+    # The per-project pages (TableTab) stay in the page stack and open from a group page.
+    _ROLE_KIND = Qt.ItemDataRole.UserRole
+
+    def _item_kind(self, item):
+        d = item.data(self._ROLE_KIND) if item is not None else None
+        return tuple(d) if d else ("", "")
+
+    def _add_header(self, text: str):
+        it = QListWidgetItem(text)
+        f = QFont()
+        f.setBold(True)
+        f.setPointSizeF(max(7.0, f.pointSizeF() * 0.9))
+        f.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 110)
+        it.setFont(f)
+        it.setFlags(Qt.ItemFlag.ItemIsEnabled)          # not selectable
+        it.setData(self._ROLE_KIND, ("header", text))
+        it.setForeground(QColor("#8a94a6"))
+        self.list.addItem(it)
+        return it
+
+    def _add_entry(self, text: str, kind: str, name: str, page: QWidget, bold: bool = False):
+        it = QListWidgetItem(text)
+        it.setData(self._ROLE_KIND, (kind, name))
+        if bold:
+            f = QFont()
+            f.setBold(True)
+            it.setFont(f)
+        self.list.addItem(it)
+        if self.pages.indexOf(page) < 0:
+            self.pages.addWidget(page)
+        self._item_pages[(kind, name)] = page
+        return it
+
+    def _on_list_row(self, row: int):
+        it = self.list.item(row) if row >= 0 else None
+        kind, name = self._item_kind(it)
+        if kind == "header":
+            return
+        if kind != "project":
+            self._drop_project_item()
+        page = self._item_pages.get((kind, name))
+        if page is not None:
+            self.pages.setCurrentWidget(page)
+
+    def _on_item_clicked(self, it):
+        # clicking the selected group again goes back from a project page to the group page
+        self._on_list_row(self.list.row(it))
+
+    def _drop_project_item(self):
+        for i in range(self.list.count() - 1, -1, -1):
+            if self._item_kind(self.list.item(i))[0] == "project":
+                self.list.takeItem(i)
+
+    def show_widget(self, page: QWidget):
+        """Show a page (and select its list entry, if it has one)."""
+        for i in range(self.list.count()):
+            if self._item_pages.get(self._item_kind(self.list.item(i))) is page:
+                self.list.setCurrentRow(i)
+                break
+        self.pages.setCurrentWidget(page)
 
     def _refresh_project_flags(self):
         try:
@@ -1715,24 +2128,28 @@ class ProjectsView(QWidget):
             except Exception:
                 c = 0
             counts[t] = c
-            total += c  # instead of calling _count_flagged again
+            total += c
 
-        # Row 0 is "Summary"
-        if self.list.count() > 0:
-            sum_item = self.list.item(0)
-            sum_item.setIcon(self._flag_icon(total > 0))
-            tip_lines = [f"{t}: {n}" for t, n in counts.items()]
-            sum_item.setToolTip(f"Total flagged: {total}\n" + ("\n".join(tip_lines) if tip_lines else ""))
-
-        # Table rows: 1..N
-        for i in range(1, self.list.count()):
+        groups = project_context.table_groups(tables)
+        for i in range(self.list.count()):
             item = self.list.item(i)
-            if not item:
-                continue
-            name = item.text()
-            c = counts.get(name, 0)
-            item.setIcon(self._flag_icon(c > 0))
-            item.setToolTip(f"{name} — {c} flagged alert{'s' if c != 1 else ''}")
+            kind, name = self._item_kind(item)
+            if kind == "summary":
+                item.setIcon(self._flag_icon(total > 0))
+                tip_lines = [f"{t}: {n}" for t, n in counts.items()]
+                item.setToolTip(f"Monitoring summary — total flagged: {total}\n" + "\n".join(tip_lines))
+            elif kind == "group":
+                members = groups.get(name, [])
+                c = sum(counts.get(t, 0) for t in members)
+                item.setIcon(self._flag_icon(c > 0))
+                item.setToolTip(f"Group {name}: {len(members)} project{'s' if len(members) != 1 else ''}, "
+                                f"{c} flagged alert{'s' if c != 1 else ''}. "
+                                "Double-click a project on the page to open its own page.")
+            elif kind == "project":
+                c = counts.get(name, 0)
+                item.setIcon(self._flag_icon(c > 0))
+                item.setToolTip(f"{name} — {c} flagged alert{'s' if c != 1 else ''}")
+        self._refresh_export_flags()
 
         # Keep the Summary page's big flagged badge in sync with the sidebar counts
         try:
@@ -1741,30 +2158,89 @@ class ProjectsView(QWidget):
         except Exception:
             pass
 
+    def _refresh_export_flags(self, force: bool = False):
+        """Traffic-light flags of the Production entries (cached; recomputed at most once a minute)."""
+        try:
+            from utils import export_monitor
+        except Exception:
+            return
+        try:
+            status = export_monitor.health_by_group(max_age_s=0 if force else 60)
+        except Exception:
+            return
+        for i in range(self.list.count()):
+            item = self.list.item(i)
+            kind, name = self._item_kind(item)
+            if kind not in ("exports", "pgroup"):
+                continue
+            lvl, issues = status.get(name if kind == "pgroup" else "", ("green", []))
+            item.setIcon(self._flag_icon(lvl))
+            head = "TXT exports, all groups" if kind == "exports" else f"TXT exports of {name}"
+            item.setToolTip(head + " (last 24 h): " + ("no issues" if not issues else
+                            f"{len(issues)} issue{'s' if len(issues) != 1 else ''}\n" + "\n".join(issues[:15])))
+        # a parser started / stopped writing TXT files for a group: rebuild the list
+        try:
+            want = export_monitor.production_groups()
+            have = sorted(n for (k, n) in self._item_pages if k == "pgroup")
+            # rebuild once per change (never loop if a page cannot be built)
+            if want != have and want != getattr(self, "_prod_rebuilt_for", None) \
+                    and not getattr(self, "_rebuilding", False):
+                self._prod_rebuilt_for = want
+                QTimer.singleShot(0, self.rebuild_preserving)
+        except Exception:
+            pass
 
     def _rebuild_once(self):
+        self._rebuilding = True
+        try:
+            self._rebuild_sections()
+        finally:
+            self._rebuilding = False
+        self._refresh_project_flags()
+
+    def _rebuild_sections(self):
         self.list.clear()
         while self.pages.count():
             w = self.pages.widget(0)
             self.pages.removeWidget(w)
             w.deleteLater()
+        self._item_pages = {}
 
-        # Summary first
-        sum_item = QListWidgetItem("Summary")
-        sum_item.setToolTip("Summary")
-        self.list.addItem(sum_item)
+        from utils.group_page import GroupPage
+        tables = _list_user_tables(self.db_path)
+        self.group_pages = {}
+        groups = project_context.table_groups(tables)
+
+        # ---- Monitoring (database)
+        self._add_header("MONITORING")
         try:
             self.summary_page = _make_summary_page(self, self.db_path, self._project_api())
         except Exception as e:
             print(f"[ProjectsView] Summary construction failed, using fallback SummaryTab: {e!r}")
             self.summary_page = SummaryTab(self.db_path)
-        self.pages.addWidget(self.summary_page)
+        self._add_entry("Summary", "summary", "Summary", self.summary_page)
+        try:
+            self.summary_page.open_group = lambda g: (self.group_pages.get(g) is not None
+                                                      and self.show_widget(self.group_pages[g]))
+        except Exception:
+            pass
 
-        # Then one TableTab per table
-        tables = _list_user_tables(self.db_path)
-        for t in tables:
-            item = QListWidgetItem(t)
-            item.setToolTip(t)
-            self.list.addItem(item)
-            self.pages.addWidget(TableTab(db_path=self.db_path, table_name=t))
-        self._refresh_project_flags()
+        for g, members in groups.items():
+            page = GroupPage(self.db_path, g, members, auto_build=self.auto_build_charts,
+                             open_project=self.select_table)
+            self.group_pages[g] = page
+            self._add_entry(f"▦ {g}  ({len(members)})", "group", g, page, bold=True)
+            for t in members:
+                self.pages.addWidget(TableTab(db_path=self.db_path, table_name=t))
+
+        # ---- Production (TXT exports)
+        try:
+            from utils import export_monitor
+            if export_monitor.has_sources():
+                self._add_header("PRODUCTION")
+                self._add_entry("Summary", "exports", "", export_monitor.ExportMonitorPage(self))
+                for g in export_monitor.production_groups():
+                    self._add_entry(f"▦ {g}", "pgroup", g, export_monitor.ExportMonitorPage(self, group=g),
+                                    bold=True)
+        except Exception as e:
+            print(f"[ProjectsView] Production section failed: {e!r}")

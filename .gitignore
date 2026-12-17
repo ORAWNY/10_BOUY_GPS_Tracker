@@ -179,3 +179,17 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+
+# Claude Code / AI assistant local files (never push)
+.claude/
+**/.claude/
+CLAUDE.md
+CLAUDE.local.md
+**/CLAUDE.md
+.mcp.json
+
+# Installer output (packaging/dist and packaging/build are covered by dist/ and build/)
+packaging/Output/
+
+# Local backups of the desktop/start-menu shortcuts (dev PC only)
+packaging/shortcut_backup/
