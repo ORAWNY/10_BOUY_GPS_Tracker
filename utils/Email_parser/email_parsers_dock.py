@@ -6,6 +6,7 @@ import sys
 import time
 import subprocess
 import re
+import threading
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QRunnable, QThreadPool, QSize, QEvent, QPointF, QRectF
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPalette, QPixmap, QTransform
@@ -29,17 +30,18 @@ class ManagedParser:
     core: CoreConfig
     refresh_tabs: bool = False
     timer: Optional[QTimer] = None  # not persisted
+    resume_from: int = 0            # not persisted: folder to carry on from after giving way
 
 
 class _RunTask(QRunnable):
-    def __init__(self, manager: 'EmailParserManager', idx: int, force_refresh: bool):
+    def __init__(self, manager: 'EmailParserManager', mp: 'ManagedParser', force_refresh: bool):
         super().__init__()
         self.manager = manager
-        self.idx = idx
+        self.mp = mp                 # the parser itself (not its list position, which can change)
         self.force = force_refresh
 
     def run(self):
-        self.manager._run_one_index(self.idx, self.force)
+        self.manager._run_one(self.mp, self.force)
 
 
 class EmailParserManager(QObject):
@@ -55,10 +57,17 @@ class EmailParserManager(QObject):
     request_refresh_tabs = pyqtSignal(str, bool)  # (db_path, force)
     app_restart_requested = pyqtSignal(str)       # reason
     settings_changed = pyqtSignal()               # a run changed a parser setting (save the project)
+    status_changed = pyqtSignal(object)           # id(ManagedParser): its status() changed
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._parsers: List[ManagedParser] = []
+        # parsers running or waiting to run (one queue entry per parser: a timer tick during a long run
+        # is skipped instead of piling up behind it)
+        self._pending: set = set()
+        self._pending_lock = threading.Lock()
+        # id(mp) -> {"state": idle|queued|running|ok|error, "since": epoch s, "last": epoch s, "secs": float}
+        self._status: Dict[int, Dict[str, Any]] = {}
         self._pool = QThreadPool.globalInstance()
         # Ensure Outlook/Webhook aren’t hit in parallel
         self._pool.setMaxThreadCount(1)
@@ -316,10 +325,50 @@ class EmailParserManager(QObject):
         except Exception:
             return False
 
-    def run_now(self, index: int, *, force_refresh: bool = True):
-        if 0 <= index < len(self._parsers):
-            self.log.emit(f"[{self._parsers[index].name}] Queued to run now…")
-            self._pool.start(_RunTask(self, index, force_refresh))
+    def run_now(self, index: int, *, force_refresh: bool = True) -> bool:
+        """Queue one run of this parser. Returns False (and logs why) when it is already running or queued."""
+        if not (0 <= index < len(self._parsers)):
+            return False
+        mp = self._parsers[index]
+        with self._pending_lock:
+            if id(mp) in self._pending:
+                self.log.emit(f"[{mp.name}] Still running or waiting from before; this run is skipped.")
+                return False
+            self._pending.add(id(mp))
+        self.log.emit(f"[{mp.name}] Queued to run now…")
+        self._set_status(mp, "queued")
+        # production (file export) parsers go to the front of the queue
+        self._pool.start(_RunTask(self, mp, force_refresh), 10 if self.is_production(mp) else 0)
+        return True
+
+    # -------------------- Priority + status --------------------
+    @staticmethod
+    def is_production(mp: "ManagedParser") -> bool:
+        """Production = writes export files (TXT / CSV); monitoring = writes the project database."""
+        return (getattr(mp.core, "output_format", "db") or "db").lower() != "db"
+
+    def _production_waiting(self, me: "ManagedParser") -> bool:
+        with self._pending_lock:
+            ids = set(self._pending)
+        return any(id(p) in ids and p is not me and self.is_production(p)
+                   and self._status.get(id(p), {}).get("state") == "queued" for p in list(self._parsers))
+
+    def status(self, mp: "ManagedParser") -> Dict[str, Any]:
+        return dict(self._status.get(id(mp)) or {"state": "idle"})
+
+    def _set_status(self, mp: "ManagedParser", state: str):
+        now = time.time()
+        st = self._status.setdefault(id(mp), {})
+        if state == "running":
+            st["since"] = now
+        elif state in ("ok", "error") and st.get("since"):
+            st["last"] = now
+            st["secs"] = now - st["since"]
+        st["state"] = state
+        self.status_changed.emit(id(mp))
+
+    def is_pending(self, index: int) -> bool:
+        return 0 <= index < len(self._parsers) and id(self._parsers[index]) in self._pending
 
     def run_all_now(self):
         for i in range(len(self._parsers)):
@@ -357,38 +406,70 @@ class EmailParserManager(QObject):
             pass
 
     def _run_one_index(self, idx: int, force_refresh: bool):
-        mp = self._parsers[idx]
+        self._run_one(self._parsers[idx], force_refresh)
+
+    def _run_one(self, mp: ManagedParser, force_refresh: bool):
+        paused = False
+        try:
+            paused = bool(self._run_one_inner(mp, force_refresh))
+        finally:
+            with self._pending_lock:
+                self._pending.discard(id(mp))
+        if paused and mp in self._parsers:         # gave way to production: carry on after it
+            self.run_now(self._parsers.index(mp), force_refresh=False)
+
+    def _run_one_inner(self, mp: ManagedParser, force_refresh: bool) -> bool:
+        """Run once; True when the run paused to let a waiting production parser go first."""
         self._housekeeping()
+        on_reset = self.settings_changed.emit        # 'reload all emails' started: save it as off now
+        yield_fn = None if self.is_production(mp) else (lambda: self._production_waiting(mp))
+        self._set_status(mp, "running")
         try:
             self.log.emit(f"[{mp.name}] Running parser…")
             was_reset = bool(getattr(mp.core, "reset_state_before_run", False))
-            core_run_parser(mp.core, logger=lambda s: self.log.emit(f"[{mp.name}] {s}"))
+            start = mp.resume_from if 0 <= mp.resume_from < len(mp.core.folder_paths or []) else 0
+            res = core_run_parser(mp.core, logger=lambda s: self.log.emit(f"[{mp.name}] {s}"),
+                                  on_state_reset=on_reset, should_yield=yield_fn, start_folder=start)
+            mp.resume_from = 0
+            if isinstance(res, dict) and "__paused__" in res:
+                mp.resume_from = int(res["__paused__"].get("next", 0) or 0)
+                self.log.emit(f"[{mp.name}] Paused for a production parser; continues next.")
+                self._set_status(mp, "queued")
+                if mp.refresh_tabs:
+                    self.request_refresh_tabs.emit(mp.core.db_path, force_refresh)
+                return True
             self.log.emit(f"[{mp.name}] Update complete.")
+            self._set_status(mp, "ok")
             if was_reset and not getattr(mp.core, "reset_state_before_run", False):
                 # the one-shot 'reload all emails' was used: save it as off
                 self.settings_changed.emit()
             if mp.refresh_tabs:
                 self.request_refresh_tabs.emit(mp.core.db_path, force_refresh)
-            return
+            return False
 
         except Exception as e:
             self.log.emit(f"[{mp.name}] ERROR: {e}")
+            self._set_status(mp, "error")
 
             if self._auto_restart_outlook and self._looks_like_outlook_error(e):
                 self.log.emit(f"[{mp.name}] Outlook/COM error detected; restarting Outlook and retrying once…")
                 self._restart_outlook()
                 try:
+                    self._set_status(mp, "running")
                     core_run_parser(mp.core, logger=lambda s: self.log.emit(f"[{mp.name}] {s}"))
                     self.log.emit(f"[{mp.name}] Update complete after Outlook restart.")
+                    self._set_status(mp, "ok")
                     if mp.refresh_tabs:
                         self.request_refresh_tabs.emit(mp.core.db_path, force_refresh)
-                    return
+                    return False
                 except Exception as e2:
                     self.log.emit(f"[{mp.name}] Retry failed after Outlook restart: {e2}")
+                    self._set_status(mp, "error")
                     if self._restart_app_on_outlook_fail:
                         self.log.emit(f"[{mp.name}] Requesting app restart due to persistent Outlook error.")
                         self.app_restart_requested.emit("outlook_error_persisted")
-                    return  # prevent falling through
+                    return False  # prevent falling through
+        return False
 
     # -------------------- Hooks from UI --------------------
     def set_auto_update(self, index: int, enabled: bool):
@@ -418,6 +499,7 @@ _PILL_SS = {
     # idle: semi-transparent so it adapts to light and dark backgrounds
     "idle":    "border-radius:8px; padding:1px 7px; font-size:10px; "
                "background: rgba(128,128,128,0.18); border: 1px solid rgba(128,128,128,0.3);",
+    "queued":  "color:#111827; background:#fbbf24; border-radius:8px; padding:1px 7px; font-size:10px;",
     "running": "color:#ffffff; background:#2563eb; border-radius:8px; padding:1px 7px; font-size:10px;",
     "ok":      "color:#ffffff; background:#16a34a; border-radius:8px; padding:1px 7px; font-size:10px;",
     "error":   "color:#ffffff; background:#dc2626; border-radius:8px; padding:1px 7px; font-size:10px;",
@@ -550,12 +632,29 @@ class _ParserCard(QFrame):
         bottom.addWidget(self._btn_cfg)
         lay.addLayout(bottom)
         self.update_interval()
+        self.refresh_status()                       # cards are rebuilt often: show the real state
 
-    def set_status(self, state: str):
-        """state: 'idle' | 'running' | 'ok' | 'error'"""
-        labels = {"idle": "idle", "running": "running…", "ok": "✓ ok", "error": "✕ error"}
-        self._status_pill.setText(labels.get(state, state))
+    def set_status(self, state: str, info: Optional[Dict[str, Any]] = None):
+        """state: 'idle' | 'queued' | 'running' | 'ok' | 'error' (info: the manager's status dict)."""
+        info = info or {}
+        text = {"idle": "idle", "queued": "waiting", "running": "running…", "ok": "✓ ok", "error": "✕ error"}.get(state, state)
+        tip = {"idle": "Not run since HydraParse started",
+               "queued": "Waiting for another parser to finish (production parsers go first)"}.get(state, "")
+        if state == "running" and info.get("since"):
+            mins = int((time.time() - info["since"]) // 60)
+            if mins >= 1:
+                text = f"running · {mins} min"
+            tip = f"Running since {time.strftime('%H:%M', time.localtime(info['since']))}"
+        elif state in ("ok", "error") and info.get("last"):
+            tip = (f"Last run {time.strftime('%H:%M', time.localtime(info['last']))}"
+                   f" ({info.get('secs', 0):.0f} s)" + (" — see the Log for the error" if state == "error" else ""))
+        self._status_pill.setText(text)
+        self._status_pill.setToolTip(tip)
         self._status_pill.setStyleSheet(_PILL_SS.get(state, _PILL_SS["idle"]))
+
+    def refresh_status(self):
+        st = self._dock.mgr.status(self._mp)
+        self.set_status(st.get("state", "idle"), st)
 
     def update_interval(self):
         """Show this parser's auto-run interval on its Auto toggle."""
@@ -569,7 +668,6 @@ class _ParserCard(QFrame):
         self._dock.mgr.settings_changed.emit()      # keep the project file in step
 
     def _on_run(self):
-        self.set_status("running")
         self._dock.mgr.run_now(self._index, force_refresh=True)
 
     def _on_edit(self):
@@ -655,8 +753,12 @@ class EmailParsersDock(QWidget):
         )
         self._cards_lay.insertWidget(0, self._empty_lbl)
 
-        # Connect log signal so we can update card status
-        self.mgr.log.connect(self._on_log)
+        # Card status comes from the manager (kept across card rebuilds); minutes ticked while running
+        self.mgr.status_changed.connect(self._on_status)
+        self._status_timer = QTimer(self)
+        self._status_timer.setInterval(30_000)
+        self._status_timer.timeout.connect(self._tick_running)
+        self._status_timer.start()
 
         self.reload()
 
@@ -701,8 +803,6 @@ class EmailParsersDock(QWidget):
         self.mgr.settings_changed.emit()     # keep the project file in step
 
     def _run_all_clicked(self):
-        for card in self._cards:
-            card.set_status("running")
         self.mgr.run_all_now()
 
     def _shared_lookups(self) -> list:
@@ -741,15 +841,12 @@ class EmailParsersDock(QWidget):
             if dlg.exec() == dlg.DialogCode.Accepted:
                 store(dlg.get_config())
 
-    def _on_log(self, msg: str):
-        """Update card status pill based on log messages."""
+    def _on_status(self, mp_id):
         for card in self._cards:
-            name = card._mp.name
-            if f"[{name}]" not in msg:
-                continue
-            if "running parser" in msg.lower():
-                card.set_status("running")
-            elif "complete" in msg.lower():
-                card.set_status("ok")
-            elif "error" in msg.lower() or "failed" in msg.lower():
-                card.set_status("error")
+            if id(card._mp) == mp_id:
+                card.refresh_status()
+
+    def _tick_running(self):
+        for card in self._cards:
+            if self.mgr.status(card._mp).get("state") == "running":
+                card.refresh_status()

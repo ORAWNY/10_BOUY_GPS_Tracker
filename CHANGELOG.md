@@ -12,6 +12,28 @@ Major release: groups, availability, sharing, TXT export monitoring, long-runnin
 installer (details below, dated entries 2026-12-11 to 2026-12-16), plus a code tidy-up. The parser state DB
 gains a `seen` column (old state DBs are migrated automatically on first run).
 
+### Fixed (2026-12-17) — Parser queue piling up during a long run
+- One queue entry per parser: while a parser is running or waiting, its timer ticks (and Run now) are
+  skipped and logged ("Still running or waiting from before; this run is skipped.") instead of queueing
+  another copy. Before, a 45-minute run let a 3-minute parser queue up ~15 times behind it. The queue now
+  holds the parser itself, not its list position (safe if a parser is removed while others wait).
+- "Reload all emails" (one-shot) is saved as off the moment the reset happens (`run_parser(...,
+  on_state_reset=)`), not when the long reload finishes: closing the app mid-reload no longer makes the
+  next start do the whole reload again.
+- Test: `dev_tools/test_parser_queue.py`.
+
+### Changed (2026-12-17) — Production parsers first; parser status kept on the cards
+- **Production parsers (TXT / CSV exports) always go first.** They are queued ahead of monitoring
+  (database) parsers, and a running monitoring parser gives way **between folders** when a production
+  parser is waiting: it stops after the folder it is on (finished folders keep their checkpoints), the
+  production parser runs, then the monitoring run carries on from the next folder. Never inside a folder
+  (it is read newest-first; stopping half-way would leave a gap). `run_parser(should_yield=, start_folder=)`.
+- **Parser cards show the real status** from the manager: waiting (amber), running · N min (start time on
+  hover), ✓ ok / ✕ error (last run time and duration on hover). Before, the status was read from log
+  lines and reset to "idle" whenever the cards were rebuilt (e.g. after Configure → OK), so a long run
+  looked idle.
+- Test: `dev_tools/test_parser_priority.py`.
+
 ### Added (2026-12-17) — Unattended start on monitoring PCs
 - `Start_HydraParse.bat` (installed next to HydraParse.exe): waits after sign-in, starts classic Outlook
   minimised if needed, then HydraParse (optional fixed project), never a second copy; log in

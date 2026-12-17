@@ -1834,21 +1834,28 @@ def _uses_outlook(cfg: EmailParserConfig) -> bool:
     return (getattr(cfg, "source_type", "outlook") or "outlook").lower() != "imap"
 
 
-def run_parser(cfg: EmailParserConfig, logger: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+def run_parser(cfg: EmailParserConfig, logger: Optional[Callable[[str], None]] = None,
+               on_state_reset: Optional[Callable[[], None]] = None,
+               should_yield: Optional[Callable[[], bool]] = None, start_folder: int = 0) -> Dict[str, Any]:
     """Run one parser pass.
 
     Outlook runs are wrapped in outlook_com_session(): COM is initialised on the
     worker thread and every Outlook object is released when the run ends, so
     MAPI objects don't pile up inside Outlook between runs.
+    on_state_reset: called right after a one-shot 'reload all emails' reset (cfg.reset_state_before_run
+    is then already False), so the caller can save that straight away, not only when the long run ends.
+    should_yield: asked before each folder after the first; True = stop here (finished folders keep their
+    checkpoints) and return with results['__paused__'] = {'remaining': n, 'next': i}, so a waiting parser can
+    run. start_folder: carry on a paused run from that folder (earlier folders were done).
     """
     try:
         if not _uses_outlook(cfg):
-            return _run_parser_impl(cfg, logger)
+            return _run_parser_impl(cfg, logger, on_state_reset, should_yield, start_folder)
 
         err_text = None
         with outlook_com_session():
             try:
-                return _run_parser_impl(cfg, logger)
+                return _run_parser_impl(cfg, logger, on_state_reset, should_yield, start_folder)
             except Exception as e:
                 # Keep the message (the manager matches on it) but drop the
                 # traceback: its frames hold live Outlook objects.
@@ -1917,7 +1924,9 @@ def _cleanup_local_output(cfg: EmailParserConfig, logger: Optional[Callable[[str
 _LAST_OUTPUT_CLEANUP: Dict[str, float] = {}
 
 
-def _run_parser_impl(cfg: EmailParserConfig, logger: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+def _run_parser_impl(cfg: EmailParserConfig, logger: Optional[Callable[[str], None]] = None,
+                     on_state_reset: Optional[Callable[[], None]] = None,
+                     should_yield: Optional[Callable[[], bool]] = None, start_folder: int = 0) -> Dict[str, Any]:
     def log(msg: str):
         if getattr(cfg, "quiet", True):
             return
@@ -2050,6 +2059,11 @@ def _run_parser_impl(cfg: EmailParserConfig, logger: Optional[Callable[[str], No
             log("State reset: cleared checkpoints/dedupe for this parser.")
             # One-shot: the next scheduled run resumes from the new checkpoints
             cfg.reset_state_before_run = False
+            if on_state_reset:
+                try:
+                    on_state_reset()        # save "done" now: a reload can take long and be interrupted
+                except Exception:
+                    pass
         except Exception as e:
             log(f"State reset failed: {e}")
 
@@ -2067,7 +2081,26 @@ def _run_parser_impl(cfg: EmailParserConfig, logger: Optional[Callable[[str], No
 
         results: Dict[str, Dict[str, int]] = {}
 
-        for raw_path in (cfg.folder_paths or []):
+        all_paths = list(cfg.folder_paths or [])
+        start_folder = start_folder if 0 <= int(start_folder or 0) < len(all_paths) else 0
+        if start_folder and logger:
+            logger(f"Continuing from folder {start_folder + 1} of {len(all_paths)} (the earlier ones were done).")
+        for fi, raw_path in enumerate(all_paths):
+            if fi < start_folder:
+                continue
+            # Give way between folders (never inside one: a half-read folder would leave a gap)
+            if fi > start_folder and should_yield is not None:
+                try:
+                    stop = bool(should_yield())
+                except Exception:
+                    stop = False
+                if stop:
+                    remaining = len(all_paths) - fi
+                    if logger:
+                        logger(f"Pausing for a waiting parser; {remaining} folder(s) continue on the next run.")
+                    results["__paused__"] = {"remaining": remaining, "next": fi}
+                    break
+
             # Normalize path; also strip mailbox prefix if present
             path = list(raw_path or [])
             if path and path[0].strip().lower() == (cfg.mailbox or DEFAULT_MAILBOX).strip().lower():
