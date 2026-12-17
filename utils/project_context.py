@@ -134,6 +134,30 @@ def auto_groups(tables: Iterable[str]) -> Dict[str, str]:
     return out
 
 
+def short_names(tables: Iterable[str]) -> Dict[str, str]:
+    """{table: short display name}: the buoy's parent folder + its own folder, e.g.
+    'Inbox_Ecowende_L8' -> 'Ecowende_L8', 'Inbox_Logger_Data_SEAI_L8' -> 'SEAI_L8'.
+    Uses the parser folder path when known, else the name rule of the groups. Names that would
+    clash (or tables that cannot be shortened) keep their full table name."""
+    tables = list(tables)
+    by_table: Dict[str, List[str]] = {}
+    for p in _state["folder_paths"]:
+        by_table.setdefault(table_name_from_path(p).lower(), p)
+    out: Dict[str, str] = {}
+    for t in tables:
+        p = by_table.get(str(t).lower())
+        if p and len(p) >= 2:
+            out[t] = table_name_from_path(p[-2:])
+        else:
+            g = _auto_group_from_name(t)
+            leaf = str(t).rsplit("_", 1)[-1]
+            out[t] = f"{g}_{leaf}" if g != UNGROUPED and leaf and leaf != t else str(t)
+    counts: Dict[str, int] = {}
+    for v in out.values():
+        counts[v.lower()] = counts.get(v.lower(), 0) + 1
+    return {t: (v if counts[v.lower()] == 1 else t) for t, v in out.items()}
+
+
 def group_of(table: str, tables_hint: Optional[Iterable[str]] = None) -> str:
     ov = _state["overrides"].get(table)
     if ov:

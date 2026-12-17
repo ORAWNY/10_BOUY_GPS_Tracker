@@ -114,7 +114,7 @@ check(res["status"].name.lower() == b[0][1], "alert engine agrees with the pill"
 page = SummaryPage(DB)
 page.import_state({"columns": ["Project", "Since last", "Battery", "Location", "Last DP"]})
 hdr = page._header_names(); ci = hdr.index("Location")
-rows = {page.table.item(r, 0).text(): page.table.item(r, ci).data(ROLE_LOCATION) for r in range(page.table.rowCount())}
+rows = {page._table_name_from_row(r): page.table.item(r, ci).data(ROLE_LOCATION) for r in range(page.table.rowCount())}
 check(rows.get(T) and rows[T][0][1] in ("green", "amber", "red"), "Summary row has the Location pill")
 alerts = page._load_alerts_status(T)
 check(not any("watch circle" in a[3] for a in alerts), "watch circle not duplicated in the Alerts column")

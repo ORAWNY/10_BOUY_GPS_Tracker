@@ -157,3 +157,20 @@ QFrame#row_resize_handle:hover { background: #334155; border-top-color: #64748b;
 /* Outline ("ghost") buttons with a transparent background: readable text in this theme */
 QPushButton[ghost="true"], QToolButton[ghost="true"] { color: #e5e7eb; }
 QPushButton[ghost="true"]:disabled, QToolButton[ghost="true"]:disabled { color: #8a94a6; }
+
+/* Docked panels (Projects, Database Selector, Email Parsers, Log): visible edges + resize handles.
+   Edge = a lighter slate than the input borders; the handle turns the button colour on hover. */
+QDockWidget::title {
+    background: #111827;
+    border: 1px solid #64748b;
+    border-bottom: none;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    padding: 5px 8px;
+    text-align: left;
+}
+QDockWidget > QWidget { border: 1px solid #64748b; }
+QMainWindow::separator { background: #334155; width: 5px; height: 5px; }
+QMainWindow::separator:hover { background: #0ea5e9; }
+QSplitter::handle { background: #334155; }
+QSplitter::handle:hover { background: #0ea5e9; }

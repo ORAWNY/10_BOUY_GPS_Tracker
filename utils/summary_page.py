@@ -1432,7 +1432,7 @@ class SummaryPage(QWidget):
         self.table.setRowCount(len(tables))
 
         tips = {
-            "Project":    "SQLite table name (one project per table).",
+            "Project":    "Parent folder + buoy folder (hover a cell for the full table name).",
             "Group":      "Folder group (the Outlook folder above the buoy's folder). Change with Groups… "
                           "on the Projects list.",
             "Availability": "Readings received / expected since parsing began (first reading to now). "
@@ -1459,6 +1459,7 @@ class SummaryPage(QWidget):
         self._apply_since_delegate(cols)
 
         now_local = pd.Timestamp.now(tz=local_zone()).tz_localize(None)
+        short = project_context.short_names(tables)
 
         for r, table_name in enumerate(tables):
             row = self._stats_cache.get(table_name, {"table": table_name})
@@ -1471,8 +1472,9 @@ class SummaryPage(QWidget):
 
             for c, colname in enumerate(cols):
                 if colname == "Project":
-                    it = QTableWidgetItem(table_name)
-                    it.setData(Qt.ItemDataRole.UserRole, table_name)
+                    it = QTableWidgetItem(short.get(table_name, table_name))
+                    it.setData(Qt.ItemDataRole.UserRole, table_name)      # the real table name (lookups use this)
+                    it.setToolTip(table_name)
                     self.table.setItem(r, c, it)
 
                 elif colname == "Count":
@@ -1552,6 +1554,9 @@ class SummaryPage(QWidget):
                     self.table.setItem(r, c, QTableWidgetItem("—"))
 
         self.table.resizeColumnsToContents()
+        if "Project" in cols:                       # a little slack: the QSS font can be wider
+            pc_i = cols.index("Project")
+            self.table.setColumnWidth(pc_i, self.table.columnWidth(pc_i) + 14)
         self.table.horizontalHeader().setStretchLastSection(True)
 
         # Force a repaint so the delegate kicks in immediately

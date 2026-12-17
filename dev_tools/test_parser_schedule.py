@@ -74,8 +74,13 @@ if len(sys.argv) > 1:
     m = EmailParserManager(); m.from_json(copy.deepcopy(ep))
     legacy = ep.get("global_interval_min")
     autos = [p for p in m.parsers() if p.core.auto_run]
-    check(f"real project: {len(m.parsers())} parsers load, auto ones keep the old {legacy} min",
-          all(mins(p) == (legacy or 15) for p in autos) and all(p.timer is None for p in m.parsers() if not p.core.auto_run),
+    # pre-2.0 file: every auto parser takes the old global interval; 2.0 file: each keeps its own
+    want = {p.name: (legacy if (legacy and "auto_run_interval_min" not in (raw.get("core") or raw)) else
+                     int((raw.get("core") or raw).get("auto_run_interval_min", 15)))
+            for p, raw in zip(m.parsers(), ep.get("parsers", []))}
+    check(f"real project: {len(m.parsers())} parsers load with their schedule"
+          + (f" (migrated from {legacy} min)" if legacy else " (per-parser)"),
+          all(mins(p) == want[p.name] for p in autos) and all(p.timer is None for p in m.parsers() if not p.core.auto_run),
           [(p.name, mins(p)) for p in m.parsers()])
     for p in m.parsers():
         if p.timer: p.timer.stop()

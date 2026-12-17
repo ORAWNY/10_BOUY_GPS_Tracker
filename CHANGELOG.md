@@ -12,6 +12,23 @@ Major release: groups, availability, sharing, TXT export monitoring, long-runnin
 installer (details below, dated entries 2026-12-11 to 2026-12-16), plus a code tidy-up. The parser state DB
 gains a `seen` column (old state DBs are migrated automatically on first run).
 
+### Changed (2026-12-17) — Simpler parsers panel, short project names, visible panel edges
+- **Email / Webhook Parsers panel:** header = Run All + a ⚙ menu (Add parser…, Export parsers…, Import
+  parsers…, Remove parser ▸ with confirmation). One compact row per parser: name, status, "Auto · N min",
+  ▶ Run now and ⚙ Configure. Source / output details, the name box and "Refresh tabs after run" moved into
+  the parser's Configure dialog ("Refresh the project pages after each run").
+- Renaming a parser in Configure now moves its state DB (checkpoint + processed ids, also -wal/-shm) using
+  the same path rule as the parser (`state_db_path`), so it does not re-read old emails. Before, a rename in
+  Configure left the state DB behind, and the old Rename button looked in the wrong folder for projects
+  whose state DB is in the project folder.
+- **Summary → Project column** shows the buoy's parent folder + its own folder (`Ecowende_L8`, `SEAI_L8`)
+  instead of the full table name (full name in the tooltip; names that would clash stay in full).
+  `project_context.short_names()`.
+- **Themes:** docked panels (Projects, Database Selector, Email Parsers, Log) get an outline and title bar,
+  and the resize handles between panels are visible and turn the button colour on hover (dark.qss /
+  light.qss). The ⚙ buttons are drawn in the theme text colour (the ⚙ emoji was grey on Windows).
+- Test: `dev_tools/test_parser_panel.py <scratch> [<db copy> <project file>]`.
+
 ### Changed (2026-12-17) — Each parser has its own auto-run interval
 - Parser **Configure** dialog: "Auto-run: ☑ Run automatically every [N] min" (1–1440 min) per parser
   (`EmailParserConfig.auto_run_interval_min`). Each parser's timer runs on its own interval.

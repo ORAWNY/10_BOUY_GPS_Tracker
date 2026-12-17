@@ -219,6 +219,9 @@ class EmailParserDialog(QDialog):
         self.auto_run_spin.setEnabled(self.auto_run_check.isChecked())
         self.auto_run_check.toggled.connect(self.auto_run_spin.setEnabled)
         f1.addRow("Auto-run:", _row(self.auto_run_check, self.auto_run_spin, stretch_first=False))
+        self.refresh_tabs_check = QCheckBox("Refresh the project pages after each run")
+        self.refresh_tabs_check.setChecked(bool(getattr(_init, "refresh_tabs", False)))
+        f1.addRow("", self.refresh_tabs_check)
         page.addWidget(g1)
 
         # ── 2. Source ──────────────────────────────────────────────────────
@@ -995,6 +998,7 @@ class EmailParserDialog(QDialog):
         cfg.missing_value = self.missing_combo.currentText()
         cfg.auto_run = self.auto_run_check.isChecked()
         cfg.auto_run_interval_min = int(self.auto_run_spin.value())
+        cfg.refresh_tabs = self.refresh_tabs_check.isChecked()
 
         cfg.txt_timestamp_mode = _combo_data(self.txt_mode_combo, "payload")
 

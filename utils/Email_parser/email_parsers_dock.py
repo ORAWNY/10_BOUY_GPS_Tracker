@@ -7,16 +7,16 @@ import time
 import subprocess
 import re
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QRunnable, QThreadPool
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QRunnable, QThreadPool, QSize, QEvent, QPointF, QRectF
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPalette, QPixmap, QTransform
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
-    QCheckBox,
-    QScrollArea, QFrame, QLineEdit, QMessageBox,
+    QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QCheckBox,
+    QScrollArea, QFrame, QMessageBox, QToolButton, QMenu,
 )
-from utils.collapsible_section import CollapsibleSection, ElidedLabel
+from utils.collapsible_section import ElidedLabel
 
 from .email_parser_dialog import EmailParserDialog
-from .email_parser_core import EmailParserConfig as CoreConfig, run_parser as core_run_parser
+from .email_parser_core import EmailParserConfig as CoreConfig, run_parser as core_run_parser, state_db_path
 from .email_parser_outlook import (
     cleanup_outlook_logging, quit_outlook_gracefully, start_outlook_process,
 )
@@ -235,6 +235,7 @@ class EmailParserManager(QObject):
                 core.parser_name = name
             core.state_dir = core.state_dir or self._compute_state_dir(core)
 
+            core.refresh_tabs = refresh_tabs      # one source of truth (shown in Configure)
             self._parsers.append(ManagedParser(name=name, core=core, refresh_tabs=refresh_tabs))
 
         self._rebuild_all_timers()
@@ -247,7 +248,7 @@ class EmailParserManager(QObject):
             core_cfg.parser_name = name
         core_cfg.state_dir = self._compute_state_dir(core_cfg)
 
-        mp = ManagedParser(name=name, core=core_cfg, refresh_tabs=False)
+        mp = ManagedParser(name=name, core=core_cfg, refresh_tabs=bool(getattr(core_cfg, "refresh_tabs", False)))
         self._parsers.append(mp)
         where = core_cfg.db_path if core_cfg.output_format == "db" else core_cfg.output_dir
         self.log.emit(f"Added parser '{mp.name}' → {core_cfg.output_format.upper()}: {where}")
@@ -265,10 +266,12 @@ class EmailParserManager(QObject):
             new_core.state_dir = self._compute_state_dir(new_core)
             mp.core = new_core
             mp.name = new_core.parser_name
+            mp.refresh_tabs = bool(getattr(new_core, "refresh_tabs", mp.refresh_tabs))
             self._ensure_timer(mp)
             self.log.emit(f"Updated parser '{mp.name}'")
 
     def rename_parser(self, index: int, new_name: str):
+        """Rename a parser and move its state DB (checkpoint + processed ids) so it keeps its place."""
         if not (0 <= index < len(self._parsers)):
             return
         mp = self._parsers[index]
@@ -276,22 +279,32 @@ class EmailParserManager(QObject):
         new_name = (new_name or "").strip()
         if not new_name or new_name == old_name:
             return
-
-        state_base = mp.core.state_dir or self._compute_state_dir(mp.core)
-        state_dir = state_base if os.path.basename(os.path.normpath(state_base)).lower() == "state" else os.path.join(state_base, "state")
-        os.makedirs(state_dir, exist_ok=True)
-        old_path = os.path.join(state_dir, f".email_parser_state_{self._slug(mp.core.parser_name)}.db")
-        new_path = os.path.join(state_dir, f".email_parser_state_{self._slug(new_name)}.db")
-
+        import copy
+        new_cfg = copy.copy(mp.core)
+        new_cfg.parser_name = new_name
+        old_path, new_path = state_db_path(mp.core), state_db_path(new_cfg)
         try:
-            if os.path.isfile(old_path) and old_path != new_path:
-                os.replace(old_path, new_path)
+            if os.path.isfile(old_path) and os.path.normcase(old_path) != os.path.normcase(new_path):
+                if os.path.exists(new_path):
+                    raise FileExistsError(f"'{new_path}' already exists")
+                os.makedirs(os.path.dirname(new_path), exist_ok=True)
+                for suffix in ("", "-wal", "-shm"):
+                    if os.path.isfile(old_path + suffix):
+                        os.replace(old_path + suffix, new_path + suffix)
         except Exception as e:
             self.log.emit(f"Rename warning: could not move state DB '{old_path}' → '{new_path}': {e}")
-
         mp.core.parser_name = new_name
         mp.name = new_name
         self.log.emit(f"Renamed parser '{old_name}' → '{new_name}'")
+
+    def remove_parser(self, index: int):
+        if 0 <= index < len(self._parsers):
+            mp = self._parsers.pop(index)
+            if mp.timer:
+                mp.timer.stop()
+                mp.timer.deleteLater()
+                mp.timer = None
+            self.log.emit(f"Removed parser '{mp.name}'")
 
     def parsers(self) -> List[ManagedParser]:
         return self._parsers
@@ -436,106 +449,107 @@ _BTN_RED_SS = (
 )
 
 
-class _ParserCard(CollapsibleSection):
-    """One collapsible card per ManagedParser."""
+_ICON_BTN_SS = (
+    "QToolButton { border: 1px solid rgba(128,128,128,0.4); border-radius: 5px; padding: 2px 6px; "
+    "  background: transparent; font-size: 12px; }"
+    "QToolButton:hover { background: rgba(128,128,128,0.15); }"
+    "QToolButton::menu-indicator { image: none; width: 0px; }"
+)
+
+
+class _GearButton(QToolButton):
+    """⚙ button drawn as a vector icon in the button's theme text colour (the ⚙ emoji is grey on Windows
+    and ignores the theme). Redrawn when the theme / stylesheet changes."""
+
+    def __init__(self, tooltip: str = "", parent=None):
+        super().__init__(parent)
+        self._colour = None                         # before setStyleSheet: it fires changeEvent
+        self.setStyleSheet(_ICON_BTN_SS)
+        self.setProperty("ghost", True)            # text colour from the theme QSS
+        self.setToolTip(tooltip)
+        self.setMinimumHeight(26)
+        self.setIconSize(QSize(16, 16))
+        self._refresh_icon()
+
+    def _refresh_icon(self):
+        try:
+            c = self.palette().color(QPalette.ColorRole.ButtonText)
+            if getattr(self, "_colour", None) == c.name():
+                return
+            self._colour = c.name()
+            self.setIcon(_gear_icon(c, 16))
+        except Exception:
+            pass                                    # never let an icon problem take the app down
+
+    def changeEvent(self, ev):
+        super().changeEvent(ev)
+        if ev.type() in (QEvent.Type.StyleChange, QEvent.Type.PaletteChange):
+            self._refresh_icon()
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self._refresh_icon()
+
+
+def _gear_icon(colour: QColor, size: int = 16) -> QIcon:
+    """Gear: ring with 8 teeth and a hollow centre."""
+    dpr = 2.0
+    pm = QPixmap(int(size * dpr), int(size * dpr)); pm.setDevicePixelRatio(dpr); pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.translate(size / 2.0, size / 2.0)
+    path = QPainterPath()
+    r_out, r_body, r_hole, tooth_w = size * 0.48, size * 0.36, size * 0.15, size * 0.22
+    path.addEllipse(QPointF(0, 0), r_body, r_body)
+    for i in range(8):
+        t = QPainterPath(); t.addRoundedRect(QRectF(-tooth_w / 2, -r_out, tooth_w, r_out - r_body + 2), 1.2, 1.2)
+        path = path.united(QTransform().rotate(45 * i).map(t))
+    hole = QPainterPath(); hole.addEllipse(QPointF(0, 0), r_hole, r_hole)
+    p.fillPath(path.subtracted(hole), colour)
+    p.end()
+    return QIcon(pm)
+
+
+class _ParserCard(QFrame):
+    """One compact row per parser: name + status, Auto toggle, Run now and ⚙ Configure.
+    Everything else (name, source, output, schedule, refresh) lives in the Configure dialog."""
 
     def __init__(self, index: int, mp: ManagedParser, dock: "EmailParsersDock"):
-        super().__init__(mp.name, dock, collapsed=True)
+        super().__init__(dock)
         self._index = index
         self._mp = mp
         self._dock = dock
+        self.setObjectName("parserRow")
+        self.setStyleSheet("QFrame#parserRow { border: 1px solid rgba(128,128,128,0.28); border-radius: 6px; }")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 6, 8, 6)
+        lay.setSpacing(4)
 
-        # ── Status pill in header ────────────────────────────────────────────
+        top = QHBoxLayout(); top.setSpacing(6)
+        self._name_lbl = ElidedLabel(mp.name)
+        self._name_lbl.setStyleSheet("font-weight: 600; background: transparent;")
+        top.addWidget(self._name_lbl, 1)
         self._status_pill = QLabel("idle")
         self._status_pill.setStyleSheet(_PILL_SS["idle"])
-        self.add_header_widget(self._status_pill)
+        top.addWidget(self._status_pill)
+        lay.addLayout(top)
 
-        # ── Auto-run toggle (always visible in header) ───────────────────────
+        bottom = QHBoxLayout(); bottom.setSpacing(6)
         self._auto_chk = QCheckBox("Auto")
         self._auto_chk.setChecked(mp.core.auto_run)
         self._auto_chk.toggled.connect(self._on_auto_toggled)
-        self.add_header_widget(self._auto_chk)
-
-        # ── Body ─────────────────────────────────────────────────────────────
-        body = QWidget()
-        body_lay = QVBoxLayout(body)
-        body_lay.setContentsMargins(10, 8, 10, 8)
-        body_lay.setSpacing(6)
-
-        # Info row
-        fmt  = (mp.core.output_format or "db").upper()
-        dest = mp.core.db_path if fmt == "DB" else (mp.core.output_dir or "—")
-        src  = "Webhook" if getattr(mp.core, "webhook_enabled", False) else (mp.core.mailbox or "Outlook")
-        info = QLabel(f"<b>Source:</b> {src}   <b>Format:</b> {fmt}")
-        info.setWordWrap(True)
-        info.setStyleSheet("font-size: 11px; background: transparent;")
-        body_lay.addWidget(info)
-        out_row = QHBoxLayout()
-        out_row.setSpacing(4)
-        out_lbl = QLabel("<b>Output:</b>")
-        out_lbl.setStyleSheet("font-size: 11px; background: transparent;")
-        out_row.addWidget(out_lbl)
-        # long paths are shortened in the middle (full path in the tooltip)
-        out_path = ElidedLabel(dest, mode=Qt.TextElideMode.ElideMiddle)
-        out_path.setStyleSheet("font-size: 11px; background: transparent;")
-        out_row.addWidget(out_path, 1)
-        body_lay.addLayout(out_row)
-        self._auto_info = QLabel("")
-        self._auto_info.setWordWrap(True)
-        self._auto_info.setStyleSheet("font-size: 11px; background: transparent;")
-        body_lay.addWidget(self._auto_info)
+        bottom.addWidget(self._auto_chk)
+        bottom.addStretch(1)
+        self._btn_run = QPushButton("▶ Run now")
+        self._btn_run.setMinimumHeight(26)
+        self._btn_run.setStyleSheet(_BTN_BLUE_SS)
+        self._btn_run.setToolTip(f"Run '{mp.name}' now")
+        self._btn_run.clicked.connect(self._on_run)
+        bottom.addWidget(self._btn_run)
+        self._btn_cfg = _GearButton(f"Configure '{mp.name}' (name, source, output, schedule…)")
+        self._btn_cfg.clicked.connect(self._on_edit)
+        bottom.addWidget(self._btn_cfg)
+        lay.addLayout(bottom)
         self.update_interval()
-
-        # Refresh-tabs toggle
-        ref_row = QHBoxLayout()
-        self._ref_chk = QCheckBox("Refresh tabs after run")
-        self._ref_chk.setChecked(mp.refresh_tabs)
-        self._ref_chk.toggled.connect(self._on_ref_toggled)
-        ref_row.addWidget(self._ref_chk)
-        ref_row.addStretch(1)
-        body_lay.addLayout(ref_row)
-
-        # Rename
-        rename_row = QHBoxLayout()
-        rename_row.addWidget(QLabel("Name:"))
-        self._name_edit = QLineEdit(mp.name)
-        self._name_edit.setMinimumHeight(30)
-        rename_row.addWidget(self._name_edit, 1)
-        btn_rename = QPushButton("Rename")
-        btn_rename.setMinimumHeight(30)
-        _ghost(btn_rename)
-        btn_rename.clicked.connect(self._on_rename)
-        rename_row.addWidget(btn_rename)
-        body_lay.addLayout(rename_row)
-        self._name_edit.setMinimumWidth(60)
-
-        # Action buttons
-        act_row = QHBoxLayout()
-        act_row.setSpacing(6)
-        btn_run = QPushButton("▶  Run Now")
-        btn_run.setMinimumHeight(28)
-        btn_run.setStyleSheet(_BTN_BLUE_SS)
-        btn_run.clicked.connect(self._on_run)
-        act_row.addWidget(btn_run)
-
-        btn_edit = QPushButton("⚙  Configure…")
-        btn_edit.setMinimumHeight(28)
-        _ghost(btn_edit)
-        btn_edit.clicked.connect(self._on_edit)
-        act_row.addWidget(btn_edit)
-
-        act_row.addStretch(1)
-
-        btn_remove = QPushButton("✕ Remove")
-        btn_remove.setMinimumHeight(28)
-        btn_remove.setStyleSheet(_BTN_RED_SS)
-        btn_remove.clicked.connect(self._on_remove)
-        act_row.addWidget(btn_remove)
-        body_lay.addLayout(act_row)
-
-        self.set_body(body)
-
-    # ── Actions ──────────────────────────────────────────────────────────────
 
     def set_status(self, state: str):
         """state: 'idle' | 'running' | 'ok' | 'error'"""
@@ -544,29 +558,15 @@ class _ParserCard(CollapsibleSection):
         self._status_pill.setStyleSheet(_PILL_SS.get(state, _PILL_SS["idle"]))
 
     def update_interval(self):
-        """Show this parser's auto-run interval on the card (header + body)."""
+        """Show this parser's auto-run interval on its Auto toggle."""
         minutes = int(getattr(self._mp.core, "auto_run_interval_min", 15) or 15)
-        on = self._auto_chk.isChecked()
         self._auto_chk.setText(f"Auto · {minutes} min")
-        self._auto_chk.setToolTip(f"Run automatically every {minutes} min (change the interval in Configure)")
-        self._auto_info.setText(f"<b>Auto-run:</b> every {minutes} min" if on else
-                                "<b>Auto-run:</b> off (tick Auto to run every "
-                                f"{minutes} min)")
+        self._auto_chk.setToolTip(f"Run automatically every {minutes} min (change the interval in ⚙ Configure)")
 
     def _on_auto_toggled(self, checked: bool):
         self._dock.mgr.set_auto_update(self._index, checked)
         self.update_interval()
         self._dock.mgr.settings_changed.emit()      # keep the project file in step
-
-    def _on_ref_toggled(self, checked: bool):
-        self._dock.mgr.set_refresh_tabs(self._index, checked)
-
-    def _on_rename(self):
-        new_name = (self._name_edit.text() or "").strip()
-        if not new_name:
-            return
-        self._dock.mgr.rename_parser(self._index, new_name)
-        self.set_title(self._dock.mgr.parsers()[self._index].name)
 
     def _on_run(self):
         self.set_status("running")
@@ -575,27 +575,11 @@ class _ParserCard(CollapsibleSection):
     def _on_edit(self):
         self._dock._edit_one(self._index)
 
-    def _on_remove(self):
-        if QMessageBox.question(
-            self._dock, "Remove parser",
-            f"Remove parser '{self._mp.name}'?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        ) == QMessageBox.StandardButton.Yes:
-            mp = self._dock.mgr._parsers[self._index]
-            if mp.timer:
-                mp.timer.stop()
-                mp.timer.deleteLater()
-            self._dock.mgr._parsers.pop(self._index)
-            self._dock.mgr.log.emit(f"Removed parser '{mp.name}'")
-            self._dock.reload()
-
 
 class EmailParsersDock(QWidget):
     """
-    Dock UI: one collapsible card per parser.
-
-    Each card is collapsed by default to save space.
-    Expand a card to see its source, output, controls, and rename/remove options.
+    Dock UI: a header (Run All + ⚙ menu: add / export / import / remove) and one compact row per parser
+    (status, Auto toggle, Run now, ⚙ Configure). All parser details are in its Configure dialog.
     """
 
     export_requested = pyqtSignal()
@@ -610,8 +594,7 @@ class EmailParsersDock(QWidget):
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(6)
 
-        # ── Top bar ──────────────────────────────────────────────────────────
-        # row 1: title + main actions
+        # ── Top bar: title, Run All, settings menu ──────────────────────────
         top = QHBoxLayout()
         top.setSpacing(6)
         title = QLabel("Email / Webhook Parsers")
@@ -623,30 +606,24 @@ class EmailParsersDock(QWidget):
         self.btn_run_all.setStyleSheet(_BTN_BLUE_SS)
         self.btn_run_all.clicked.connect(self._run_all_clicked)
         top.addWidget(self.btn_run_all)
-        self.btn_add = QPushButton("＋ Add")
-        self.btn_add.setMinimumHeight(28)
-        _ghost(self.btn_add)
-        self.btn_add.clicked.connect(self._add_clicked)
-        top.addWidget(self.btn_add)
-        root.addLayout(top)
 
-        # row 2: sharing
-        row3 = QHBoxLayout()
-        row3.setSpacing(6)
-        row3.addStretch(1)
-        self.btn_export = QPushButton("⇪ Export…")
-        self.btn_export.setMinimumHeight(28)
-        _ghost(self.btn_export)
-        self.btn_export.setToolTip("Save parsers and their lookup files to a .hpparsers file for another computer")
-        self.btn_export.clicked.connect(self.export_requested.emit)
-        self.btn_import = QPushButton("⇩ Import…")
-        self.btn_import.setMinimumHeight(28)
-        _ghost(self.btn_import)
-        self.btn_import.setToolTip("Add parsers (with their lookups) from a .hpparsers file")
-        self.btn_import.clicked.connect(self.import_requested.emit)
-        row3.addWidget(self.btn_export)
-        row3.addWidget(self.btn_import)
-        root.addLayout(row3)
+        self.btn_settings = _GearButton("Parser settings: add, export, import, remove")
+        self.btn_settings.setMinimumHeight(28)
+        self.btn_settings.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.settings_menu = QMenu(self.btn_settings)
+        self.act_add = self.settings_menu.addAction("＋  Add parser…", self._add_clicked)
+        self.settings_menu.addSeparator()
+        self.act_export = self.settings_menu.addAction("⇪  Export parsers…", self.export_requested.emit)
+        self.act_export.setToolTip("Save parsers and their lookup files to a .hpparsers file for another computer")
+        self.act_import = self.settings_menu.addAction("⇩  Import parsers…", self.import_requested.emit)
+        self.act_import.setToolTip("Add parsers (with their lookups) from a .hpparsers file")
+        self.settings_menu.addSeparator()
+        self.remove_menu = self.settings_menu.addMenu("✕  Remove parser")
+        self.remove_menu.aboutToShow.connect(self._fill_remove_menu)
+        self.settings_menu.setToolTipsVisible(True)
+        self.btn_settings.setMenu(self.settings_menu)
+        top.addWidget(self.btn_settings)
+        root.addLayout(top)
 
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
@@ -702,6 +679,27 @@ class EmailParsersDock(QWidget):
 
     # ── Actions ───────────────────────────────────────────────────────────────
 
+    def _fill_remove_menu(self):
+        self.remove_menu.clear()
+        parsers = self.mgr.parsers()
+        if not parsers:
+            self.remove_menu.addAction("(no parsers)").setEnabled(False)
+            return
+        for i, mp in enumerate(parsers):
+            self.remove_menu.addAction(mp.name, lambda i=i: self._remove_one(i))
+
+    def _remove_one(self, index: int, confirm: bool = True):
+        if not (0 <= index < len(self.mgr.parsers())):
+            return
+        name = self.mgr.parsers()[index].name
+        if confirm and QMessageBox.question(
+                self, "Remove parser", f"Remove parser '{name}'?\n\nIts data and state files are kept on disk.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        self.mgr.remove_parser(index)
+        self.reload()
+        self.mgr.settings_changed.emit()     # keep the project file in step
+
     def _run_all_clicked(self):
         for card in self._cards:
             card.set_status("running")
@@ -728,18 +726,20 @@ class EmailParsersDock(QWidget):
     def _edit_one(self, index: int):
         if 0 <= index < len(self.mgr._parsers):
             mp = self.mgr._parsers[index]
-            def apply(cfg):
-                # Save in Configure headers: store this parser and the project straight away
+            mp.core.refresh_tabs = mp.refresh_tabs
+
+            def store(cfg):
+                # a new name in Configure: move the state DB first so the parser keeps its checkpoint
+                new_name = (getattr(cfg, "parser_name", "") or "").strip()
+                if new_name and new_name != self.mgr._parsers[index].name:
+                    self.mgr.rename_parser(index, new_name)
                 self.mgr.update_parser(index, cfg)
                 self.reload()
-                self.mgr.settings_changed.emit()
-
-            dlg = EmailParserDialog(self, initial=mp.core, shared_lookups=self._shared_lookups(), on_apply=apply)
-            if dlg.exec() == dlg.DialogCode.Accepted:
-                new_core = dlg.get_config()
-                self.mgr.update_parser(index, new_core)
-                self.reload()
                 self.mgr.settings_changed.emit()     # keep the project file in step
+
+            dlg = EmailParserDialog(self, initial=mp.core, shared_lookups=self._shared_lookups(), on_apply=store)
+            if dlg.exec() == dlg.DialogCode.Accepted:
+                store(dlg.get_config())
 
     def _on_log(self, msg: str):
         """Update card status pill based on log messages."""
