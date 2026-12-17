@@ -19,7 +19,7 @@ Data availability: how much of the expected data actually arrived.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -38,15 +38,22 @@ class Availability:
     interval_source: str      # "auto" | "set"
     start: pd.Timestamp
     end: pd.Timestamp
+    ignored: int = 0                    # stray readings before the deployment start (not counted)
+    ignored_until: Optional[pd.Timestamp] = None
 
     def text(self) -> str:
         return f"{self.pct:.0f}%"
 
     def tooltip(self) -> str:
         src = "set by user" if self.interval_source == "set" else "auto-detected"
-        return (f"{self.received:,} of {self.expected:,} expected readings "
-                f"(one every {fmt_interval(self.interval_s)}, {src})\n"
-                f"{self.start:%Y-%m-%d %H:%M} → {self.end:%Y-%m-%d %H:%M}")
+        tip = (f"{self.received:,} of {self.expected:,} expected readings "
+               f"(one every {fmt_interval(self.interval_s)}, {src})\n"
+               f"{self.start:%Y-%m-%d %H:%M} → {self.end:%Y-%m-%d %H:%M}")
+        if self.ignored:
+            tip += (f"\nIgnoring {self.ignored} stray early reading{'s' if self.ignored != 1 else ''} "
+                    f"(last {self.ignored_until:%Y-%m-%d}) separated from the data by "
+                    f"{STRAY_GAP_DAYS:.0f}+ days")
+        return tip
 
 
 def fmt_interval(seconds: Optional[float]) -> str:
@@ -120,6 +127,33 @@ def interval_for(table: str, ts) -> tuple[Optional[float], str]:
     return infer_interval_s(ts), "auto"
 
 
+# A tiny cluster of readings at the very start, cut off from the rest by a long gap (e.g. one old test
+# email from months before the deployment), is not part of the deployment: availability starts after it.
+STRAY_GAP_DAYS = 30.0
+STRAY_MAX_FRACTION = 0.01     # at most 1 % of the readings …
+STRAY_MIN_ALLOWED = 3         # … but always allow a few
+
+
+def deployment_start(ts) -> Tuple[int, Optional[pd.Timestamp]]:
+    """(index of the first reading that counts, timestamp of the last ignored reading or None).
+
+    Repeatedly drops a leading cluster when the gap after it is >= STRAY_GAP_DAYS and it holds at most
+    max(STRAY_MIN_ALLOWED, 1 %) of the readings. Gaps later in the data are never skipped (they are outages)."""
+    t = _sorted_times(ts)
+    n = int(t.size)
+    if n < 2:
+        return 0, None
+    limit = max(STRAY_MIN_ALLOWED, int(n * STRAY_MAX_FRACTION))
+    gap_ns = np.int64(STRAY_GAP_DAYS * 86400 * 1e9)
+    big = np.flatnonzero(np.diff(t.astype("datetime64[ns]").astype(np.int64)) >= gap_ns) + 1
+    first = 0
+    for i in big:                       # i = index of the first reading after a long gap
+        if i > limit:
+            break
+        first = int(i)
+    return first, (pd.Timestamp(t[first - 1]) if first else None)
+
+
 def _count_distinct_slots(t: np.ndarray, interval_s: float) -> int:
     """Greedy count: a reading counts when >= half an interval after the last counted one."""
     if t.size == 0:
@@ -150,19 +184,23 @@ def compute(ts, *, start=None, end=None, interval_s: Optional[float] = None,
     if not interval_s:
         return None
 
-    first = pd.Timestamp(t[0])
+    k, stray_last = deployment_start(t)
+    first = pd.Timestamp(t[k])
     now = pd.Timestamp(now) if now is not None else pd.Timestamp.now(tz=_local_zone()).tz_localize(None)
     s = max(pd.Timestamp(start), first) if start is not None else first
+    # the stray readings only matter (and are reported) when the window reaches back to them
+    ignored = k if (k and (start is None or pd.Timestamp(start) <= stray_last)) else 0
     e = min(pd.Timestamp(end), now) if end is not None else now
     if e < s:
-        return Availability(0.0, 0, 0, interval_s, interval_source, s, e)
+        return Availability(0.0, 0, 0, interval_s, interval_source, s, e, ignored, stray_last if ignored else None)
 
     win = t[(t >= np.datetime64(s)) & (t <= np.datetime64(e))]
     received = _count_distinct_slots(win, interval_s)
     expected = int((e - s).total_seconds() // interval_s) + 1
     received = min(received, expected)
     pct = 100.0 * received / expected if expected else 0.0
-    return Availability(pct, received, expected, float(interval_s), interval_source, s, e)
+    return Availability(pct, received, expected, float(interval_s), interval_source, s, e,
+                        ignored, stray_last if ignored else None)
 
 
 def daily_detail(ts, *, start=None, end=None, interval_s: Optional[float] = None, now=None) -> pd.DataFrame:
@@ -175,7 +213,8 @@ def daily_detail(ts, *, start=None, end=None, interval_s: Optional[float] = None
     if not interval_s:
         return pd.DataFrame(columns=cols, dtype=float)
     now = pd.Timestamp(now) if now is not None else pd.Timestamp.now(tz=_local_zone()).tz_localize(None)
-    s = max(pd.Timestamp(start), pd.Timestamp(t[0])) if start is not None else pd.Timestamp(t[0])
+    first = pd.Timestamp(t[deployment_start(t)[0]])
+    s = max(pd.Timestamp(start), first) if start is not None else first
     e = min(pd.Timestamp(end), now) if end is not None else now
     if e < s:
         return pd.DataFrame(columns=cols, dtype=float)

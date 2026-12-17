@@ -12,6 +12,15 @@ Major release: groups, availability, sharing, TXT export monitoring, long-runnin
 installer (details below, dated entries 2026-12-11 to 2026-12-16), plus a code tidy-up. The parser state DB
 gains a `seen` column (old state DBs are migrated automatically on first run).
 
+### Fixed (2026-12-17) — Availability ignores stray early readings
+- A tiny cluster of readings at the very start that is cut off from the rest by 30+ days (at most 1 % of the
+  readings, minimum 3) is no longer counted as the start of the deployment (`availability.deployment_start`).
+  Example: SEAI_L8 had one old RockBLOCK email from 17 Jul 2026, four months before the deployment began
+  (19 Nov), so "since start" availability counted four empty months: 15 % -> 84 %. Applies to the Summary
+  column, group pages, the project availability chart and the daily chart; the tooltip says how many early
+  readings were ignored. Outages later in the data, and larger earlier blocks, still count.
+- Test: `dev_tools/test_availability_stray.py [<db copy> [<old availability.py>]]`.
+
 ### Changed (2026-12-17) — Simpler parsers panel, short project names, visible panel edges
 - **Email / Webhook Parsers panel:** header = Run All + a ⚙ menu (Add parser…, Export parsers…, Import
   parsers…, Remove parser ▸ with confirmation). One compact row per parser: name, status, "Auto · N min",
