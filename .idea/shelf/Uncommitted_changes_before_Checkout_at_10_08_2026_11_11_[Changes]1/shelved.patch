@@ -1,0 +1,789 @@
+Index: utils/Email_parser/email_parser_dialog.py
+IDEA additional info:
+Subsystem: com.intellij.openapi.diff.impl.patch.BaseRevisionTextPatchEP
+<+># email_parser_dialog.py\r\nfrom __future__ import annotations\r\nfrom typing import Optional\r\nimport os\r\nimport re\r\n\r\nfrom PyQt6.QtCore import Qt, QDateTime\r\nfrom PyQt6.QtWidgets import (\r\n    QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel, QLineEdit, QPushButton,\r\n    QFileDialog, QListWidget, QListWidgetItem, QMessageBox, QCheckBox, QComboBox,\r\n    QStackedWidget, QWidget, QDateTimeEdit, QGroupBox, QToolButton, QFrame, QScrollArea\r\n)\r\n\r\nfrom utils.Email_parser.email_parser_core import (\r\n    EmailParserConfig, DEFAULT_MAILBOX, list_outlook_folder_paths\r\n)\r\nfrom utils.Email_parser.email_parser_ftp import FTPSession\r\n\r\nfrom datetime import datetime, timezone, timedelta\r\ntry:\r\n    # Python 3.9+\r\n    from zoneinfo import ZoneInfo, available_timezones\r\nexcept Exception:\r\n    ZoneInfo = None\r\n    def available_timezones():  # fallback; user can install tzdata to populate\r\n        return {\"UTC\"}\r\n\r\n\r\nDT_FORMAT = \"yyyy-MM-dd HH:mm:ss\"\r\n\r\ndef _hhmm_to_minutes(s: str) -> int:\r\n    \"\"\"\r\n    Parse strings like '+01:15', '-00:30', '1:00', '90' (minutes), or '0'.\r\n    Returns signed minutes. Invalid/blank -> 0.\r\n    \"\"\"\r\n    raw = (s or \"\").strip()\r\n    if not raw:\r\n        return 0\r\n    # Pure integer (minutes)\r\n    if re.fullmatch(r\"[+-]?\\d+\", raw):\r\n        try:\r\n            return int(raw)\r\n        except Exception:\r\n            return 0\r\n    # HH:MM with optional sign\r\n    m = re.fullmatch(r\"\\s*([+-])?\\s*(\\d{1,2})\\s*:\\s*(\\d{1,2})\\s*\", raw)\r\n    if not m:\r\n        return 0\r\n    sign = -1 if (m.group(1) == \"-\") else 1\r\n    hh = int(m.group(2))\r\n    mm = int(m.group(3))\r\n    return sign * (hh * 60 + mm)\r\n\r\ndef _fmt_offset(td):\r\n    # td can be None for odd zones; treat as zero\r\n    total_min = int((td or timedelta(0)).total_seconds() // 60)\r\n    sign = \"+\" if total_min >= 0 else \"-\"\r\n    total_min = abs(total_min)\r\n    hh, mm = divmod(total_min, 60)\r\n    return f\"UTC{sign}{hh:02d}:{mm:02d}\", (1 if sign == \"+\" else -1) * (hh * 60 + mm)\r\n\r\ndef _build_timezone_options(reference_dt=None):\r\n    \"\"\"\r\n    Returns list[dict]: {\r\n      \"value\": \"Europe/Berlin\",\r\n      \"label\": \"Europe/Berlin (UTC+02:00)\",\r\n      \"offset_min\": 120,\r\n      \"is_dst\": True,\r\n    }\r\n    Sorted by offset then name. Use 'label' for display, 'value' to store.\r\n    \"\"\"\r\n    if reference_dt is None:\r\n        reference_dt = datetime.now(timezone.utc)\r\n    if ZoneInfo is None:\r\n        return [{\"value\": \"UTC\", \"label\": \"UTC (UTC+00:00)\", \"offset_min\": 0, \"is_dst\": False}]\r\n\r\n    opts = []\r\n    for tz in sorted(available_timezones()):\r\n        zi = ZoneInfo(tz)\r\n        local = reference_dt.astimezone(zi)\r\n        offset_label, offset_min = _fmt_offset(local.utcoffset())\r\n        is_dst = bool(local.dst() and local.dst().total_seconds() != 0)\r\n        opts.append({\r\n            \"value\": tz,\r\n            \"label\": f\"{tz} ({offset_label})\",\r\n            \"offset_min\": offset_min,\r\n            \"is_dst\": is_dst,\r\n        })\r\n    opts.sort(key=lambda r: (r[\"offset_min\"], r[\"value\"]))\r\n    return opts\r\n\r\n\r\n\r\nclass CollapsibleSection(QWidget):\r\n    \"\"\"Small helper: a collapsible titled section.\"\"\"\r\n    def __init__(self, title: str, content: QWidget, *, start_collapsed: bool = False, parent=None):\r\n        super().__init__(parent)\r\n        self._content = content\r\n\r\n        # Header\r\n        self.btn = QToolButton()\r\n        self.btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)\r\n        self.btn.setArrowType(Qt.ArrowType.RightArrow if start_collapsed else Qt.ArrowType.DownArrow)\r\n        self.btn.setText(title)\r\n        self.btn.setCheckable(True)\r\n        self.btn.setChecked(not start_collapsed)\r\n        self.btn.clicked.connect(self._toggle)\r\n\r\n        # Separator line (optional)\r\n        line = QFrame()\r\n        line.setFrameShape(QFrame.Shape.HLine)\r\n        line.setFrameShadow(QFrame.Shadow.Sunken)\r\n\r\n        lay = QVBoxLayout(self)\r\n        lay.setContentsMargins(0, 0, 0, 0)\r\n        hdr = QHBoxLayout()\r\n        hdr.addWidget(self.btn)\r\n        hdr.addStretch(1)\r\n        lay.addLayout(hdr)\r\n        lay.addWidget(self._content)\r\n        lay.addWidget(line)\r\n\r\n        self._content.setVisible(not start_collapsed)\r\n\r\n    def _toggle(self, checked: bool):\r\n        self._content.setVisible(checked)\r\n        self.btn.setArrowType(Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow)\r\n\r\n\r\nclass EmailParserDialog(QDialog):\r\n    def __init__(self, parent=None, default_db_dir: str = \"\", initial: Optional[EmailParserConfig] = None):\r\n        super().__init__(parent)\r\n        self.setWindowTitle(\"Configure Email/Webhook Parser\")\r\n        self.setModal(True)\r\n        # Bigger, tidier defaults\r\n        self.setMinimumSize(1100, 800)\r\n        self.resize(1200, 900)\r\n        self.setSizeGripEnabled(True)\r\n\r\n        self._default_db_dir = default_db_dir\r\n        self._initial = initial or EmailParserConfig()\r\n\r\n        # ──────────────────────────────────────\r\n        # Top-level: scrollable container\r\n        # ──────────────────────────────────────\r\n        root = QVBoxLayout(self)\r\n        scroller = QScrollArea(self)\r\n        scroller.setWidgetResizable(True)\r\n        scroller.setFrameShape(QFrame.Shape.NoFrame)\r\n        root.addWidget(scroller)\r\n\r\n        host = QWidget()\r\n        scroller.setWidget(host)\r\n        page = QVBoxLayout(host)\r\n        page.setContentsMargins(12, 12, 12, 12)\r\n        page.setSpacing(12)\r\n\r\n        # ──────────────────────────────────────\r\n        # Section 1: Source selection + per-source settings (stacked)\r\n        # ──────────────────────────────────────\r\n        src_container = QWidget()\r\n        src_layout = QVBoxLayout(src_container)\r\n\r\n        # Source selector\r\n        src_row = QHBoxLayout()\r\n        src_row.addWidget(QLabel(\"Source:\"))\r\n        self.source_combo = QComboBox()\r\n        self.source_combo.addItems([\"Outlook\", \"Webhook\", \"BDC Backup\", \"CSV Source\"])\r\n        # Determine initial source\r\n        _init = self._initial\r\n        if getattr(_init, \"csv_source_enabled\", False):\r\n            _init_src = \"CSV Source\"\r\n        elif getattr(_init, \"bdc_backup_enabled\", False):\r\n            _init_src = \"BDC Backup\"\r\n        elif getattr(_init, \"webhook_enabled\", False):\r\n            _init_src = \"Webhook\"\r\n        else:\r\n            _init_src = \"Outlook\"\r\n        self.source_combo.setCurrentText(_init_src)\r\n        self.source_combo.setMinimumWidth(220)\r\n        src_row.addWidget(self.source_combo, 1)\r\n        src_layout.addLayout(src_row)\r\n\r\n        # Per-source pages\r\n        self.stack = QStackedWidget()\r\n        self.page_outlook = self._build_page_outlook()\r\n        self.page_webhook = self._build_page_webhook()\r\n        self.page_bdc = self._build_page_bdc()\r\n        self.page_csv = self._build_page_csv()\r\n        self.stack.addWidget(self.page_outlook)   # index 0\r\n        self.stack.addWidget(self.page_webhook)   # index 1\r\n        self.stack.addWidget(self.page_bdc)       # index 2\r\n        self.stack.addWidget(self.page_csv)       # index 3\r\n        src_layout.addWidget(self.stack)\r\n\r\n        sec_source = CollapsibleSection(\"Source\", src_container, start_collapsed=False)\r\n        page.addWidget(sec_source)\r\n\r\n        # ──────────────────────────────────────\r\n        # Section 2: Output & formatting\r\n        # ──────────────────────────────────────\r\n        out_container = QWidget()\r\n        out_form = QFormLayout(out_container)\r\n        out_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)\r\n        out_form.setFormAlignment(Qt.AlignmentFlag.AlignTop)\r\n\r\n        # Parser name\r\n        self.name_edit = QLineEdit(self._initial.parser_name or \"\")\r\n        if not self.name_edit.text().strip():\r\n            if (self._initial.output_format or \"db\").lower() == \"db\" and self._initial.db_path:\r\n                self.name_edit.setText(os.path.splitext(os.path.basename(self._initial.db_path))[0])\r\n            elif self._initial.output_dir:\r\n                self.name_edit.setText(f\"{os.path.basename(self._initial.output_dir)}_{(self._initial.output_format or 'db').lower()}\")\r\n            else:\r\n                self.name_edit.setText(\"parser\")\r\n\r\n        # Mailbox label-ish\r\n        self.mailbox_edit = QLineEdit(self._initial.mailbox or DEFAULT_MAILBOX)\r\n\r\n        # Output format\r\n        self.format_combo = QComboBox()\r\n        self.format_combo.addItems([\"db\", \"csv\", \"txt\"])\r\n        self.format_combo.setCurrentText((self._initial.output_format or \"db\").lower())\r\n        self.format_combo.currentTextChanged.connect(self._refresh_visibility)\r\n\r\n        # DB path row\r\n        self.db_path_edit = QLineEdit(self._initial.db_path or \"\")\r\n        btn_browse_db = QPushButton(\"Browse…\")\r\n        btn_browse_db.clicked.connect(self._pick_db_path)\r\n        self.db_row = QHBoxLayout()\r\n        self.db_row.addWidget(self.db_path_edit, 1)\r\n        self.db_row.addWidget(btn_browse_db)\r\n\r\n        # Output directory row (csv/txt)\r\n        self.output_dir_edit = QLineEdit(self._initial.output_dir or \"\")\r\n        btn_browse_dir = QPushButton(\"Choose…\")\r\n        btn_browse_dir.clicked.connect(self._pick_output_dir)\r\n        self.dir_row = QHBoxLayout()\r\n        self.dir_row.addWidget(self.output_dir_edit, 1)\r\n        self.dir_row.addWidget(btn_browse_dir)\r\n\r\n        # Destinations\r\n        self.chk_write_local = QCheckBox(\"Write locally\")\r\n        self.chk_write_local.setChecked(getattr(self._initial, \"use_local_output\", True))\r\n        self.chk_upload_ftp = QCheckBox(\"Upload via FTP/FTPS\")\r\n        self.chk_upload_ftp.setChecked(getattr(self._initial, \"use_ftp_output\", False))\r\n        self.chk_write_local.toggled.connect(self._refresh_visibility)\r\n        self.chk_upload_ftp.toggled.connect(self._refresh_visibility)\r\n\r\n        # FTP settings group\r\n        self.grp_ftp = QGroupBox(\"FTP / FTPS\")\r\n        ftp_form = QFormLayout(self.grp_ftp)\r\n\r\n        self.ftp_host_edit = QLineEdit(getattr(self._initial, \"ftp_host\", \"\"))\r\n        self.ftp_port_edit = QLineEdit(str(getattr(self._initial, \"ftp_port\", 21)))\r\n        self.ftp_user_edit = QLineEdit(getattr(self._initial, \"ftp_username\", \"\"))\r\n        self.ftp_pass_edit = QLineEdit(getattr(self._initial, \"ftp_password\", \"\"))\r\n        self.ftp_pass_edit.setEchoMode(QLineEdit.EchoMode.Password)\r\n        self.ftp_dir_edit = QLineEdit(getattr(self._initial, \"ftp_remote_dir\", \"\"))\r\n        self.ftp_tls_chk = QCheckBox(\"Use FTPS (TLS)\")\r\n        self.ftp_tls_chk.setChecked(getattr(self._initial, \"ftp_use_tls\", False))\r\n        self.ftp_pasv_chk = QCheckBox(\"Passive mode\")\r\n        self.ftp_pasv_chk.setChecked(getattr(self._initial, \"ftp_passive\", True))\r\n        self.ftp_timeout_edit = QLineEdit(str(getattr(self._initial, \"ftp_timeout\", 20)))\r\n        self.ftp_check_chk = QCheckBox(\"Check connection on Start\")\r\n        self.ftp_check_chk.setChecked(getattr(self._initial, \"ftp_check_on_start\", True))\r\n        self.ftp_delete_chk = QCheckBox(\"Delete local files after upload\")\r\n        self.ftp_delete_chk.setChecked(getattr(self._initial, \"ftp_delete_local_after_upload\", False))\r\n        self.ftp_vrf_chk = QCheckBox(\"Create .vrf control file for TXT uploads\")\r\n        self.ftp_vrf_chk.setChecked(getattr(self._initial, \"ftp_make_vrf_files\", False))\r\n        self.ftp_test_btn = QPushButton(\"Test FTP…\")\r\n        self.ftp_test_btn.clicked.connect(self._test_ftp)\r\n\r\n        ftp_form.addRow(\"Host:\", self.ftp_host_edit)\r\n        ftp_form.addRow(\"Port:\", self.ftp_port_edit)\r\n        ftp_form.addRow(\"Username:\", self.ftp_user_edit)\r\n        ftp_form.addRow(\"Password:\", self.ftp_pass_edit)\r\n        ftp_form.addRow(\"Remote directory:\", self.ftp_dir_edit)\r\n        ftp_form.addRow(self.ftp_tls_chk)\r\n        ftp_form.addRow(self.ftp_pasv_chk)\r\n        ftp_form.addRow(self.ftp_vrf_chk)\r\n        ftp_form.addRow(\"Timeout (s):\", self.ftp_timeout_edit)\r\n        ftp_form.addRow(self.ftp_check_chk)\r\n        ftp_form.addRow(self.ftp_delete_chk)\r\n        ftp_form.addRow(self.ftp_test_btn)\r\n\r\n        # Granularity\r\n        self.gran_combo = QComboBox()\r\n        self.gran_combo.addItems([\"email\", \"day\", \"week\", \"month\"])\r\n        self.gran_combo.setCurrentText((self._initial.file_granularity or \"day\").lower())\r\n\r\n        # Lookup\r\n        self.lookup_edit = QLineEdit(self._initial.lookup_path or \"\")\r\n        btn_lookup = QPushButton(\"Lookup…\")\r\n        btn_lookup.clicked.connect(self._pick_lookup)\r\n        self.lookup_row = QHBoxLayout()\r\n        self.lookup_row.addWidget(self.lookup_edit, 1)\r\n        self.lookup_row.addWidget(btn_lookup)\r\n\r\n        # Filename pattern\r\n        self.pattern_edit = QLineEdit(self._initial.filename_pattern or \"(payload_datetime)\")\r\n        pattern_help = QLabel(\r\n            \"Filename tokens (case-insensitive): (payload_datetime), (date), (time), (datetime), \"\r\n            \"(sender), (folder), (received_last10min) / (use_nearest_10_min), and TX tokens \"\r\n            \"(transmit_time),(transmit_ts12),(transmit_iso) [also 'transit_*' aliases]. \"\r\n            \"When granularity='email' and your pattern has no time-like token, the HHMMSS is appended.\\n\"\r\n            \"Examples: (C_S)(received_last10min) → S23251001104000; \"\r\n            \"(TAG)_(transmit_time) → L3_251001104000\"\r\n        )\r\n        pattern_help.setWordWrap(True)\r\n        pattern_help.setStyleSheet(\"color: gray; font-style: italic;\")\r\n\r\n        # Missing value\r\n        self.missing_combo = QComboBox()\r\n        self.missing_combo.setEditable(True)\r\n        self.missing_combo.addItems([\"\", \"-9999\", \"N/A\", \"0\"])\r\n        self.missing_combo.setCurrentText(self._initial.missing_value or \"\")\r\n\r\n        # ── NEW: TXT/D-line timestamp behavior & time shifts ─────────────────\r\n        self.grp_time = QGroupBox(\"Timestamp & Time Shifts\")\r\n        time_form = QFormLayout(self.grp_time)\r\n\r\n        # --- Time zone (DST-aware) shift controls ---\r\n        self.chk_use_tz = QCheckBox(\"Convert timestamps from UTC to time zone\")\r\n        self.chk_use_tz.setChecked(getattr(self._initial, \"use_timezone_shift\", False))\r\n\r\n        self.tz_combo = QComboBox()\r\n        self.tz_combo.setEditable(True)  # type-to-search 600+ zones\r\n\r\n        def _populate_tz_combo(init_value: str):\r\n            self.tz_combo.clear()\r\n            options = _build_timezone_options()  # labels reflect current DST\r\n            for opt in options:\r\n                # text shown to user\r\n                self.tz_combo.addItem(opt[\"label\"], userData=opt[\"value\"])\r\n            # try to select initial tz by value (IANA ID)\r\n            iana = (init_value or \"\").strip() or \"UTC\"\r\n            for i in range(self.tz_combo.count()):\r\n                if self.tz_combo.itemData(i) == iana:\r\n                    self.tz_combo.setCurrentIndex(i)\r\n                    break\r\n\r\n        init_tz = getattr(self._initial, \"timezone_name\", \"\") or \"UTC\"\r\n        _populate_tz_combo(init_tz)\r\n\r\n        # show TZ picker only if enabled\r\n        def _toggle_tz_widgets(on: bool):\r\n            self.tz_combo.setEnabled(on)\r\n            btn_refresh_tz.setEnabled(on)\r\n\r\n        btn_refresh_tz = QToolButton()\r\n        btn_refresh_tz.setText(\"↻\")\r\n        btn_refresh_tz.setToolTip(\"Refresh timezone offsets (reflect DST now)\")\r\n        btn_refresh_tz.clicked.connect(lambda: _populate_tz_combo(self.tz_combo.currentData() or \"UTC\"))\r\n\r\n        tz_row = QHBoxLayout()\r\n        tz_row.addWidget(self.tz_combo, 1)\r\n        tz_row.addWidget(btn_refresh_tz, 0)\r\n\r\n        _toggle_tz_widgets(self.chk_use_tz.isChecked())\r\n        self.chk_use_tz.toggled.connect(_toggle_tz_widgets)\r\n\r\n        time_form.addRow(self.chk_use_tz, QWidget())  # place checkbox as label row\r\n        time_form.addRow(\"\", tz_row)\r\n\r\n        txt = QLabel(\r\n            \"TXT timestamp override works for #S→#D and inbound #D lines.\\n\"\r\n            \"• Lookup 'timestamp_field' can be a column name, 'received_last10min' (or 'use_nearest_10_min'), \"\r\n            \"'transmit_time'/'transmit_ts12', or 'transmit_last10min'. You may add an inline offset like '+01:10'.\\n\"\r\n            \"• After that, the global Payload shift below (if enabled) is applied.\\n\"\r\n            \"• Filename tokens can use the snapped/shifted values via the tokens listed above.\"\r\n        )\r\n        txt.setWordWrap(True)\r\n        txt.setStyleSheet(\"color: gray;\")\r\n        time_form.addRow(txt)\r\n\r\n        # Fallback TXT timestamp base (only used when lookup doesn't specify)\r\n        self.txt_mode_combo = QComboBox()\r\n        self.txt_mode_combo.addItems([\"payload\", \"received_prev10\"])\r\n        self.txt_mode_combo.setCurrentText(getattr(self._initial, \"txt_timestamp_mode\", \"payload\"))\r\n        time_form.addRow(\"TXT fallback timestamp base:\", self.txt_mode_combo)\r\n\r\n        # Payload time shift\r\n        self.chk_shift_payload = QCheckBox(\"Shift payload timestamps by\")\r\n        self.chk_shift_payload.setChecked(bool(getattr(self._initial, \"shift_payload_time\", False)))\r\n        self.shift_payload_edit = QLineEdit(getattr(self._initial, \"payload_time_shift\", \"+00:00\"))\r\n        self.shift_payload_edit.setPlaceholderText(\"+HH:MM or minutes\")\r\n        time_row1 = QHBoxLayout()\r\n        time_row1.addWidget(self.chk_shift_payload)\r\n        time_row1.addWidget(self.shift_payload_edit, 1)\r\n        time_form.addRow(time_row1)\r\n\r\n        # Filename time shift\r\n        self.chk_shift_filename = QCheckBox(\"Shift filename time tokens by\")\r\n        self.chk_shift_filename.setChecked(bool(getattr(self._initial, \"shift_filename_time\", False)))\r\n        self.shift_filename_edit = QLineEdit(getattr(self._initial, \"filename_time_shift\", \"+00:00\"))\r\n        self.shift_filename_edit.setPlaceholderText(\"+HH:MM or minutes\")\r\n        time_row2 = QHBoxLayout()\r\n        time_row2.addWidget(self.chk_shift_filename)\r\n        time_row2.addWidget(self.shift_filename_edit, 1)\r\n        time_form.addRow(time_row2)\r\n        # ────────────────────────────────────────────────────────────────────\r\n\r\n        # Auto-run\r\n        self.auto_run_check = QCheckBox(\"Enable auto-run for this parser\")\r\n        self.auto_run_check.setChecked(self._initial.auto_run)\r\n\r\n        # Assemble Output section\r\n        out_form.addRow(\"Parser name:\", self.name_edit)\r\n        out_form.addRow(\"Mailbox (label only):\", self.mailbox_edit)\r\n        out_form.addRow(\"Output format:\", self.format_combo)\r\n        out_form.addRow(\"Output .db path:\", self.db_row)\r\n        out_form.addRow(self.chk_write_local)\r\n        out_form.addRow(self.chk_upload_ftp)\r\n        out_form.addRow(\"Output folder (csv/txt):\", self.dir_row)\r\n        out_form.addRow(self.grp_ftp)\r\n        out_form.addRow(\"Granularity:\", self.gran_combo)\r\n        out_form.addRow(\"Header lookup:\", self.lookup_row)\r\n        out_form.addRow(\"Filename pattern:\", self.pattern_edit)\r\n        out_form.addRow(\"Missing value:\", self.missing_combo)\r\n        out_form.addRow(pattern_help)\r\n        out_form.addRow(self.grp_time)\r\n        out_form.addRow(\"\", self.auto_run_check)\r\n\r\n        sec_output = CollapsibleSection(\"Output & Formatting\", out_container, start_collapsed=False)\r\n        page.addWidget(sec_output)\r\n\r\n        # ──────────────────────────────────────\r\n        # Section 3: Range & checkpoint (per parser)\r\n        # ──────────────────────────────────────\r\n        range_container = QWidget()\r\n        r_lay = QFormLayout(range_container)\r\n\r\n        self.chk_from = QCheckBox(\"Set a 'From' time (older bound)\")\r\n        self.dt_from = QDateTimeEdit()\r\n        self.dt_from.setDisplayFormat(DT_FORMAT)\r\n        self.dt_from.setCalendarPopup(True)\r\n        self.dt_from.setEnabled(False)\r\n\r\n        self.chk_to = QCheckBox(\"Set a 'To' time (newer bound)\")\r\n        self.dt_to = QDateTimeEdit()\r\n        self.dt_to.setDisplayFormat(DT_FORMAT)\r\n        self.dt_to.setCalendarPopup(True)\r\n        self.dt_to.setEnabled(False)\r\n\r\n        self.chk_from.toggled.connect(self.dt_from.setEnabled)\r\n        self.chk_to.toggled.connect(self.dt_to.setEnabled)\r\n\r\n        if (self._initial.manual_from or \"\").strip():\r\n            self.chk_from.setChecked(True)\r\n            self.dt_from.setEnabled(True)\r\n            self.dt_from.setDateTime(QDateTime.fromString(self._initial.manual_from, DT_FORMAT))\r\n        if (self._initial.manual_to or \"\").strip():\r\n            self.chk_to.setChecked(True)\r\n            self.dt_to.setEnabled(True)\r\n            self.dt_to.setDateTime(QDateTime.fromString(self._initial.manual_to, DT_FORMAT))\r\n\r\n        self.chk_respect = QCheckBox(\"Respect existing checkpoint when scanning (recommended)\")\r\n        self.chk_respect.setChecked(getattr(self._initial, \"respect_checkpoint\", True))\r\n\r\n        self.chk_update = QCheckBox(\"Advance checkpoint after this run\")\r\n        self.chk_update.setChecked(getattr(self._initial, \"update_checkpoint\", True))\r\n\r\n        self.chk_reset = QCheckBox(\"Reset this parser’s state **before** this run\")\r\n        self.chk_reset.setChecked(getattr(self._initial, \"reset_state_before_run\", False))\r\n        self.chk_reset.setToolTip(\"Clears per-parser state DB (checkpoints, exports, processed ids) before running.\")\r\n\r\n        tip = QLabel(\r\n            \"Tips:\\n\"\r\n            \"• Leave 'To' unset to keep parsing up to now.\\n\"\r\n            \"• Set 'From' and uncheck “Respect checkpoint” to reparse older mail from that time.\\n\"\r\n            \"• Uncheck “Advance checkpoint” for a one-off historical run that doesn’t move the checkpoint.\"\r\n        )\r\n        tip.setWordWrap(True)\r\n        tip.setStyleSheet(\"color: gray;\")\r\n\r\n        r_lay.addRow(self.chk_from, self.dt_from)\r\n        r_lay.addRow(self.chk_to, self.dt_to)\r\n        r_lay.addRow(self.chk_respect)\r\n        r_lay.addRow(self.chk_update)\r\n        r_lay.addRow(self.chk_reset)\r\n        r_lay.addRow(tip)\r\n\r\n        sec_range = CollapsibleSection(\"Range & Checkpoints\", range_container, start_collapsed=True)\r\n        page.addWidget(sec_range)\r\n\r\n        # ──────────────────────────────────────\r\n        # Section 4: Advanced (placeholder)\r\n        # ──────────────────────────────────────\r\n        adv_container = QWidget()\r\n        adv_layout = QVBoxLayout(adv_container)\r\n        note = QLabel(\"Advanced settings can be added here (e.g., lookback hours spinner, quiet logging toggle).\")\r\n        note.setWordWrap(True)\r\n        note.setStyleSheet(\"color: gray;\")\r\n        adv_layout.addWidget(note)\r\n        sec_adv = CollapsibleSection(\"Advanced\", adv_container, start_collapsed=True)\r\n        page.addWidget(sec_adv)\r\n\r\n        # ──────────────────────────────────────\r\n        # Bottom buttons\r\n        # ──────────────────────────────────────\r\n        btn_row = QHBoxLayout()\r\n        btn_row.addStretch(1)\r\n        self.btn_ok = QPushButton(\"OK\")\r\n        self.btn_cancel = QPushButton(\"Cancel\")\r\n        self.btn_ok.clicked.connect(self.accept)\r\n        self.btn_cancel.clicked.connect(self.reject)\r\n        btn_row.addWidget(self.btn_ok)\r\n        btn_row.addWidget(self.btn_cancel)\r\n        page.addLayout(btn_row)\r\n\r\n        # Signals and initial state\r\n        self.source_combo.currentTextChanged.connect(self._on_source_changed)\r\n        self._on_source_changed(self.source_combo.currentText())\r\n        self._refresh_visibility()\r\n\r\n    # ──────────────────────────────────────\r\n    # Per-source pages\r\n    # ──────────────────────────────────────\r\n    def _build_page_outlook(self) -> QWidget:\r\n        w = QWidget()\r\n        v = QVBoxLayout(w)\r\n\r\n        folders_row = QHBoxLayout()\r\n        left_col = QVBoxLayout()\r\n        right_col = QVBoxLayout()\r\n\r\n        left_col.addWidget(QLabel(\"Available Outlook folders (relative to mailbox):\"))\r\n        self.available_list = QListWidget()\r\n        left_col.addWidget(self.available_list, 1)\r\n\r\n        btns = QVBoxLayout()\r\n        self.btn_load = QPushButton(\"Load Folders\")\r\n        self.btn_add = QPushButton(\"→\")\r\n        self.btn_remove = QPushButton(\"←\")\r\n        self.btn_add.clicked.connect(self._add_selected)\r\n        self.btn_remove.clicked.connect(self._remove_selected)\r\n        self.btn_load.clicked.connect(self._load_folders)\r\n        btns.addWidget(self.btn_load)\r\n        btns.addStretch(1)\r\n        btns.addWidget(self.btn_add)\r\n        btns.addWidget(self.btn_remove)\r\n        btns.addStretch(2)\r\n\r\n        right_col.addWidget(QLabel(\"Selected folder paths:\"))\r\n        self.selected_list = QListWidget()\r\n        right_col.addWidget(self.selected_list, 1)\r\n\r\n        folders_row.addLayout(left_col, 5)\r\n        folders_row.addLayout(btns, 1)\r\n        folders_row.addLayout(right_col, 5)\r\n\r\n        v.addLayout(folders_row, 1)\r\n        return w\r\n\r\n    def _build_page_webhook(self) -> QWidget:\r\n        w = QWidget()\r\n        v = QVBoxLayout(w)\r\n\r\n        web_grid = QFormLayout()\r\n        self.webhook_url_edit = QLineEdit(getattr(self._initial, \"webhook_url\", \"\"))\r\n        self.webhook_auth_edit = QLineEdit(getattr(self._initial, \"webhook_auth_header\", \"\"))\r\n        self.webhook_since_param_edit = QLineEdit(getattr(self._initial, \"webhook_since_param\", \"since\"))\r\n        self.webhook_limit_param_edit = QLineEdit(getattr(self._initial, \"webhook_limit_param\", \"limit\"))\r\n        self.webhook_limit_edit = QLineEdit(str(getattr(self._initial, \"webhook_limit\", 200)))\r\n\r\n        web_grid.addRow(QLabel(\"Webhook settings\"))\r\n        web_grid.addRow(\"Feed URL:\", self.webhook_url_edit)\r\n        web_grid.addRow(\"Auth header (optional):\", self.webhook_auth_edit)\r\n        web_grid.addRow(\"Since param:\", self.webhook_since_param_edit)\r\n        web_grid.addRow(\"Limit param:\", self.webhook_limit_param_edit)\r\n        web_grid.addRow(\"Limit:\", self.webhook_limit_edit)\r\n        v.addLayout(web_grid)\r\n\r\n        v.addWidget(QLabel(\"Note: Webhook polling ignores folders; a logical 'WEBHOOK' tag is used internally.\"))\r\n        return w\r\n\r\n    def _build_page_bdc(self) -> QWidget:\r\n        w = QWidget()\r\n        v = QVBoxLayout(w)\r\n\r\n        frm = QFormLayout()\r\n        self.bdc_folder_edit = QLineEdit(getattr(self._initial, \"bdc_backup_folder\", \"\"))\r\n        btn_bdc = QPushButton(\"Browse…\")\r\n        btn_bdc.clicked.connect(self._pick_bdc_folder)\r\n        bdc_row = QHBoxLayout()\r\n        bdc_row.addWidget(self.bdc_folder_edit, 1)\r\n        bdc_row.addWidget(btn_bdc)\r\n        frm.addRow(\"BDC backup folder:\", bdc_row)\r\n        v.addLayout(frm)\r\n\r\n        desc = QLabel(\r\n            \"BDC backup files are .txt files containing comma-separated JSON records \"\r\n            \"(status: 'failed' or 'pending'). Each record's 'message' field is parsed \"\r\n            \"as a #D payload and exported using the standard TXT pipeline.\\n\\n\"\r\n            \"The TAG field from the #D line is used as the sender key for lookup JSON files.\"\r\n        )\r\n        desc.setWordWrap(True)\r\n        desc.setStyleSheet(\"color: gray; font-style: italic;\")\r\n        v.addWidget(desc)\r\n        v.addStretch(1)\r\n        return w\r\n\r\n    def _build_page_csv(self) -> QWidget:\r\n        w = QWidget()\r\n        outer = QVBoxLayout(w)\r\n\r\n        scroll = QScrollArea()\r\n        scroll.setWidgetResizable(True)\r\n        scroll.setFrameShape(QFrame.Shape.NoFrame)\r\n        inner = QWidget()\r\n        scroll.setWidget(inner)\r\n        v = QVBoxLayout(inner)\r\n        v.setSpacing(8)\r\n        outer.addWidget(scroll)\r\n\r\n        # Folder + optional config JSON\r\n        frm_folder = QFormLayout()\r\n        self.csv_folder_edit = QLineEdit(getattr(self._initial, \"csv_source_folder\", \"\"))\r\n        btn_csv_folder = QPushButton(\"Browse…\")\r\n        btn_csv_folder.clicked.connect(self._pick_csv_folder)\r\n        csv_folder_row = QHBoxLayout()\r\n        csv_folder_row.addWidget(self.csv_folder_edit, 1)\r\n        csv_folder_row.addWidget(btn_csv_folder)\r\n        frm_folder.addRow(\"CSV source folder:\", csv_folder_row)\r\n\r\n        self.csv_config_edit = QLineEdit(getattr(self._initial, \"csv_source_config\", \"\"))\r\n        btn_csv_cfg = QPushButton(\"Browse…\")\r\n        btn_csv_cfg.clicked.connect(self._pick_csv_config)\r\n        csv_cfg_row = QHBoxLayout()\r\n        csv_cfg_row.addWidget(self.csv_config_edit, 1)\r\n        csv_cfg_row.addWidget(btn_csv_cfg)\r\n        frm_folder.addRow(\"Per-pattern config JSON (optional):\", csv_cfg_row)\r\n        v.addLayout(frm_folder)\r\n\r\n        # #D header defaults group\r\n        grp_hdr = QGroupBox(\"#D Header Defaults\")\r\n        hdr_form = QFormLayout(grp_hdr)\r\n        self.csv_xyz_edit = QLineEdit(getattr(self._initial, \"csv_xyz\", \"\"))\r\n        self.csv_tag_edit = QLineEdit(getattr(self._initial, \"csv_tag\", \"\"))\r\n        self.csv_k1_edit = QLineEdit(getattr(self._initial, \"csv_k1\", \"K1\"))\r\n        self.csv_m2_edit = QLineEdit(getattr(self._initial, \"csv_m2\", \"MW\"))\r\n        self.csv_batlbl_edit = QLineEdit(getattr(self._initial, \"csv_battery_label\", \"Battery\"))\r\n        self.csv_batval_edit = QLineEdit(getattr(self._initial, \"csv_battery_value\", \"12.0\"))\r\n        hdr_form.addRow(\"XYZ:\", self.csv_xyz_edit)\r\n        hdr_form.addRow(\"TAG (device ID):\", self.csv_tag_edit)\r\n        hdr_form.addRow(\"K1:\", self.csv_k1_edit)\r\n        hdr_form.addRow(\"M2:\", self.csv_m2_edit)\r\n        hdr_form.addRow(\"Battery label:\", self.csv_batlbl_edit)\r\n        hdr_form.addRow(\"Battery value:\", self.csv_batval_edit)\r\n        v.addWidget(grp_hdr)\r\n\r\n        # Timestamp group\r\n        grp_ts = QGroupBox(\"Timestamp\")\r\n        ts_form = QFormLayout(grp_ts)\r\n        self.csv_ts_col_edit = QLineEdit(getattr(self._initial, \"csv_timestamp_col\", \"timestamp\"))\r\n        self.csv_ts_fmt_combo = QComboBox()\r\n        self.csv_ts_fmt_combo.addItems([\"auto\", \"%Y-%m-%d %H:%M:%S\", \"%Y-%m-%dT%H:%M:%S\",\r\n                                        \"%d/%m/%Y %H:%M:%S\", \"%d/%m/%Y %H:%M\",\r\n                                        \"%Y-%m-%d %H:%M\", \"%Y%m%d%H%M%S\"])\r\n        self.csv_ts_fmt_combo.setEditable(True)\r\n        self.csv_ts_fmt_combo.setCurrentText(getattr(self._initial, \"csv_timestamp_format\", \"auto\"))\r\n        ts_form.addRow(\"Timestamp column:\", self.csv_ts_col_edit)\r\n        ts_form.addRow(\"Format (auto = try all):\", self.csv_ts_fmt_combo)\r\n        v.addWidget(grp_ts)\r\n\r\n        # Column handling group\r\n        grp_cols = QGroupBox(\"Column Handling\")\r\n        cols_form = QFormLayout(grp_cols)\r\n        self.csv_skip_cols_edit = QLineEdit(getattr(self._initial, \"csv_skip_cols\", \"\"))\r\n        self.csv_skip_cols_edit.setPlaceholderText(\"Comma-separated column names to exclude\")\r\n        self.csv_skip_nan_chk = QCheckBox(\"Skip rows/cells where value is NaN / empty\")\r\n        self.csv_skip_nan_chk.setChecked(getattr(self._initial, \"csv_skip_nan\", True))\r\n        self.csv_seq_edit = QLineEdit(str(getattr(self._initial, \"csv_seq_start\", 1)))\r\n        self.csv_seq_edit.setPlaceholderText(\"Starting sequence number (integer)\")\r\n        cols_form.addRow(\"Skip columns:\", self.csv_skip_cols_edit)\r\n        cols_form.addRow(self.csv_skip_nan_chk)\r\n        cols_form.addRow(\"Sequence start:\", self.csv_seq_edit)\r\n        v.addWidget(grp_cols)\r\n\r\n        note = QLabel(\r\n            \"Each CSV row becomes one #D message. All columns except the timestamp column \"\r\n            \"are appended as key=value pairs after the Battery field.\\n\"\r\n            \"A per-pattern config JSON lets you override header defaults per filename pattern \"\r\n            \"(fnmatch style, e.g. 'Alpha_*.csv').\"\r\n        )\r\n        note.setWordWrap(True)\r\n        note.setStyleSheet(\"color: gray; font-style: italic;\")\r\n        v.addWidget(note)\r\n        v.addStretch(1)\r\n        return w\r\n\r\n    # ──────────────────────────────────────\r\n    # UI helpers\r\n    # ──────────────────────────────────────\r\n    def _on_source_changed(self, name: str):\r\n        idx = {\"Outlook\": 0, \"Webhook\": 1, \"BDC Backup\": 2, \"CSV Source\": 3}.get(name, 0)\r\n        self.stack.setCurrentIndex(idx)\r\n        self.mailbox_edit.setEnabled(True)\r\n        self._refresh_visibility()\r\n\r\n        is_outlook = (idx == 0)\r\n        if is_outlook and self._initial.folder_paths:\r\n            if self.available_list.count() == 0 and self.selected_list.count() == 0:\r\n                for p in self._initial.folder_paths:\r\n                    it = QListWidgetItem(\" > \".join(p))\r\n                    it.setData(Qt.ItemDataRole.UserRole, p)\r\n                    self.selected_list.addItem(it)\r\n\r\n    def _refresh_visibility(self):\r\n        fmt = (self.format_combo.currentText() or \"db\").lower()\r\n        is_db = (fmt == \"db\")\r\n        files_mode = not is_db\r\n\r\n        # DB-only widgets\r\n        for i in range(self.db_row.count()):\r\n            w = self.db_row.itemAt(i).widget()\r\n            if w:\r\n                w.setVisible(is_db)\r\n\r\n        # File outputs visibility\r\n        self.chk_write_local.setVisible(files_mode)\r\n        self.chk_upload_ftp.setVisible(files_mode)\r\n        self.gran_combo.setVisible(files_mode)\r\n        self.pattern_edit.setVisible(files_mode)\r\n\r\n        # Lookup applies to all modes\r\n        for i in range(self.lookup_row.count()):\r\n            w = self.lookup_row.itemAt(i).widget()\r\n            if w:\r\n                w.setVisible(True)\r\n\r\n        # Show local dir picker only if writing locally\r\n        show_local_dir = files_mode and self.chk_write_local.isChecked()\r\n        for i in range(self.dir_row.count()):\r\n            w = self.dir_row.itemAt(i).widget()\r\n            if w:\r\n                w.setVisible(show_local_dir)\r\n\r\n        # Show FTP group only if FTP is enabled\r\n        self.grp_ftp.setVisible(files_mode and self.chk_upload_ftp.isChecked())\r\n        # Show the .vrf option only when TXT + FTP\r\n        show_vrf = files_mode and self.chk_upload_ftp.isChecked() and (self.format_combo.currentText().lower() == \"txt\")\r\n        if hasattr(self, \"ftp_vrf_chk\"):\r\n            self.ftp_vrf_chk.setVisible(show_vrf)\r\n\r\n        # Time-shift group only for files (affects TXT and filenames)\r\n        self.grp_time.setVisible(files_mode)\r\n\r\n    # ──────────────────────────────────────\r\n    # Outlook folder picker handlers\r\n    # ──────────────────────────────────────\r\n    def _load_folders(self):\r\n        self.available_list.clear()\r\n        mailbox = (self.mailbox_edit.text() or DEFAULT_MAILBOX).strip() or DEFAULT_MAILBOX\r\n        try:\r\n            paths = list_outlook_folder_paths(mailbox)\r\n            for p in paths:\r\n                txt = \" > \".join(p)\r\n                it = QListWidgetItem(txt)\r\n                it.setData(Qt.ItemDataRole.UserRole, p)\r\n                self.available_list.addItem(it)\r\n        except Exception as e:\r\n            QMessageBox.critical(self, \"Outlook\", f\"Failed to list folders:\\n{e}\")\r\n\r\n    def _add_selected(self):\r\n        for it in self.available_list.selectedItems():\r\n            p = list(it.data(Qt.ItemDataRole.UserRole) or [])\r\n            if not p:\r\n                continue\r\n            exists = False\r\n            for j in range(self.selected_list.count()):\r\n                if self.selected_list.item(j).data(Qt.ItemDataRole.UserRole) == p:\r\n                    exists = True\r\n                    break\r\n            if not exists:\r\n                s = QListWidgetItem(\" > \".join(p))\r\n                s.setData(Qt.ItemDataRole.UserRole, p)\r\n                self.selected_list.addItem(s)\r\n\r\n    def _remove_selected(self):\r\n        for it in self.selected_list.selectedItems():\r\n            idx = self.selected_list.row(it)\r\n            self.selected_list.takeItem(idx)\r\n\r\n    # ──────────────────────────────────────\r\n    # Common pickers\r\n    # ──────────────────────────────────────\r\n    def _pick_db_path(self):\r\n        base = self._default_db_dir or os.getcwd()\r\n        path, _ = QFileDialog.getSaveFileName(self, \"Choose output .db\", base, \"SQLite DB (*.db)\")\r\n        if path:\r\n            if not path.lower().endswith(\".db\"):\r\n                path += \".db\"\r\n            self.db_path_edit.setText(path)\r\n\r\n    def _pick_output_dir(self):\r\n        base = self._default_db_dir or os.getcwd()\r\n        path = QFileDialog.getExistingDirectory(self, \"Choose output folder\", base)\r\n        if path:\r\n            self.output_dir_edit.setText(path)\r\n\r\n    def _pick_lookup(self):\r\n        base = self._default_db_dir or os.getcwd()\r\n        file_path, _ = QFileDialog.getOpenFileName(self, \"Choose lookup JSON (or Cancel to pick a folder)\", base, \"JSON (*.json)\")\r\n        if file_path:\r\n            self.lookup_edit.setText(file_path)\r\n            return\r\n        dir_path = QFileDialog.getExistingDirectory(self, \"Choose lookup folder (per-sender JSONs)\", base)\r\n        if dir_path:\r\n            self.lookup_edit.setText(dir_path)\r\n\r\n    def _pick_bdc_folder(self):\r\n        base = self._default_db_dir or os.getcwd()\r\n        path = QFileDialog.getExistingDirectory(self, \"Choose BDC backup folder\", base)\r\n        if path:\r\n            self.bdc_folder_edit.setText(path)\r\n\r\n    def _pick_csv_folder(self):\r\n        base = self._default_db_dir or os.getcwd()\r\n        path = QFileDialog.getExistingDirectory(self, \"Choose CSV source folder\", base)\r\n        if path:\r\n            self.csv_folder_edit.setText(path)\r\n\r\n    def _pick_csv_config(self):\r\n        base = self._default_db_dir or os.getcwd()\r\n        path, _ = QFileDialog.getOpenFileName(self, \"Choose per-pattern config JSON\", base, \"JSON (*.json)\")\r\n        if path:\r\n            self.csv_config_edit.setText(path)\r\n\r\n    # ──────────────────────────────────────\r\n    # FTP test\r\n    # ──────────────────────────────────────\r\n    def _test_ftp(self):\r\n        # Build a temporary config with current FTP fields\r\n        try:\r\n            port = int(self.ftp_port_edit.text().strip() or \"21\")\r\n        except Exception:\r\n            port = 21\r\n        try:\r\n            timeout = int(self.ftp_timeout_edit.text().strip() or \"20\")\r\n        except Exception:\r\n            timeout = 20\r\n\r\n        tmp = EmailParserConfig(\r\n            ftp_host=self.ftp_host_edit.text().strip(),\r\n            ftp_port=port,\r\n            ftp_username=self.ftp_user_edit.text().strip(),\r\n            ftp_password=self.ftp_pass_edit.text(),\r\n            ftp_remote_dir=self.ftp_dir_edit.text().strip(),\r\n            ftp_use_tls=self.ftp_tls_chk.isChecked(),\r\n            ftp_passive=self.ftp_pasv_chk.isChecked(),\r\n            ftp_timeout=timeout,\r\n            quiet=False,\r\n        )\r\n        try:\r\n            with FTPSession(tmp) as sess:\r\n                ok, msg = sess.test_connection()\r\n            if ok:\r\n                QMessageBox.information(self, \"FTP\", \"Connection OK.\")\r\n            else:\r\n                QMessageBox.critical(self, \"FTP\", f\"Connection failed:\\n{msg}\")\r\n        except Exception as e:\r\n            QMessageBox.critical(self, \"FTP\", f\"Connection error:\\n{e}\")\r\n\r\n    # ──────────────────────────────────────\r\n    # Export config\r\n    # ──────────────────────────────────────\r\n    def get_config(self) -> EmailParserConfig:\r\n        cfg = EmailParserConfig()\r\n        cfg.mailbox = (self.mailbox_edit.text() or DEFAULT_MAILBOX).strip() or DEFAULT_MAILBOX\r\n        cfg.parser_name = (self.name_edit.text() or \"\").strip() or \"parser\"\r\n\r\n        fmt = (self.format_combo.currentText() or \"db\").lower()\r\n        cfg.output_format = fmt\r\n        cfg.db_path = (self.db_path_edit.text() or \"\").strip()\r\n        cfg.output_dir = (self.output_dir_edit.text() or \"\").strip()\r\n        cfg.file_granularity = (self.gran_combo.currentText() or \"day\").lower()\r\n        cfg.lookup_path = (self.lookup_edit.text() or \"\").strip()\r\n\r\n        cfg.filename_pattern = (self.pattern_edit.text() or \"(payload_datetime)\").strip()\r\n        cfg.filename_code = \"\"  # legacy, unused\r\n        cfg.missing_value = self.missing_combo.currentText()\r\n        cfg.auto_run = self.auto_run_check.isChecked()\r\n\r\n        # TXT fallback (used when lookup doesn't specify timestamp_field)\r\n        cfg.txt_timestamp_mode = (self.txt_mode_combo.currentText() or \"payload\").strip().lower()\r\n\r\n        # Global shifts (payload & filename)\r\n        cfg.shift_payload_time = self.chk_shift_payload.isChecked()\r\n        cfg.payload_time_shift = (self.shift_payload_edit.text() or \"\").strip() or \"+00:00\"\r\n        cfg.payload_time_shift_minutes = _hhmm_to_minutes(cfg.payload_time_shift)\r\n\r\n        cfg.shift_filename_time = self.chk_shift_filename.isChecked()\r\n        cfg.filename_time_shift = (self.shift_filename_edit.text() or \"\").strip() or \"+00:00\"\r\n        cfg.filename_time_shift_minutes = _hhmm_to_minutes(cfg.filename_time_shift)\r\n        cfg.use_timezone_shift = self.chk_use_tz.isChecked()\r\n        # store the underlying zone ID (IANA), not the pretty label\r\n        cfg.timezone_name = (self.tz_combo.currentData() or self.tz_combo.currentText() or \"\").strip()\r\n\r\n        # Source flags\r\n        src = self.source_combo.currentText()\r\n        cfg.webhook_enabled = (src == \"Webhook\")\r\n        cfg.bdc_backup_enabled = (src == \"BDC Backup\")\r\n        cfg.csv_source_enabled = (src == \"CSV Source\")\r\n\r\n        # Outlook folders → folder_paths\r\n        cfg.folder_paths = []\r\n        if src == \"Outlook\":\r\n            for i in range(self.selected_list.count()):\r\n                p = list(self.selected_list.item(i).data(Qt.ItemDataRole.UserRole) or [])\r\n                if p and p[0].strip().lower() == cfg.mailbox.strip().lower():\r\n                    p = p[1:]\r\n                cfg.folder_paths.append(p)\r\n        elif src == \"Webhook\":\r\n            cfg.folder_paths = [[\"WEBHOOK\"]]\r\n        elif src == \"BDC Backup\":\r\n            cfg.folder_paths = [[\"BDC_BACKUP\"]]\r\n        elif src == \"CSV Source\":\r\n            cfg.folder_paths = [[\"CSV_SOURCE\"]]\r\n\r\n        # WEBHOOK settings\r\n        cfg.webhook_url = getattr(self, \"webhook_url_edit\", QLineEdit()).text().strip()\r\n        cfg.webhook_auth_header = getattr(self, \"webhook_auth_edit\", QLineEdit()).text().strip()\r\n        cfg.webhook_since_param = getattr(self, \"webhook_since_param_edit\", QLineEdit(\"since\")).text().strip() or \"since\"\r\n        cfg.webhook_limit_param = getattr(self, \"webhook_limit_param_edit\", QLineEdit(\"limit\")).text().strip() or \"limit\"\r\n        try:\r\n            cfg.webhook_limit = int(getattr(self, \"webhook_limit_edit\", QLineEdit(\"200\")).text().strip() or \"200\")\r\n        except Exception:\r\n            cfg.webhook_limit = 200\r\n\r\n        # BDC Backup settings\r\n        cfg.bdc_backup_folder = getattr(self, \"bdc_folder_edit\", QLineEdit()).text().strip()\r\n\r\n        # CSV Source settings\r\n        cfg.csv_source_folder = getattr(self, \"csv_folder_edit\", QLineEdit()).text().strip()\r\n        cfg.csv_source_config = getattr(self, \"csv_config_edit\", QLineEdit()).text().strip()\r\n        cfg.csv_xyz = getattr(self, \"csv_xyz_edit\", QLineEdit()).text().strip()\r\n        cfg.csv_tag = getattr(self, \"csv_tag_edit\", QLineEdit()).text().strip()\r\n        cfg.csv_k1 = getattr(self, \"csv_k1_edit\", QLineEdit(\"K1\")).text().strip() or \"K1\"\r\n        cfg.csv_m2 = getattr(self, \"csv_m2_edit\", QLineEdit(\"MW\")).text().strip() or \"MW\"\r\n        cfg.csv_battery_label = getattr(self, \"csv_batlbl_edit\", QLineEdit(\"Battery\")).text().strip() or \"Battery\"\r\n        cfg.csv_battery_value = getattr(self, \"csv_batval_edit\", QLineEdit(\"12.0\")).text().strip() or \"12.0\"\r\n        cfg.csv_timestamp_col = getattr(self, \"csv_ts_col_edit\", QLineEdit(\"timestamp\")).text().strip() or \"timestamp\"\r\n        cfg.csv_timestamp_format = getattr(self, \"csv_ts_fmt_combo\", QComboBox()).currentText().strip() or \"auto\"\r\n        cfg.csv_skip_cols = getattr(self, \"csv_skip_cols_edit\", QLineEdit()).text().strip()\r\n        cfg.csv_skip_nan = getattr(self, \"csv_skip_nan_chk\", QCheckBox()).isChecked() if hasattr(self, \"csv_skip_nan_chk\") else True\r\n        try:\r\n            cfg.csv_seq_start = int(getattr(self, \"csv_seq_edit\", QLineEdit(\"1\")).text().strip() or \"1\")\r\n        except Exception:\r\n            cfg.csv_seq_start = 1\r\n\r\n        # Range/checkpoint → core config\r\n        cfg.manual_from = self.dt_from.text().strip() if self.chk_from.isChecked() else \"\"\r\n        cfg.manual_to = self.dt_to.text().strip() if self.chk_to.isChecked() else \"\"\r\n        cfg.respect_checkpoint = self.chk_respect.isChecked()\r\n        cfg.update_checkpoint = self.chk_update.isChecked()\r\n        cfg.reset_state_before_run = self.chk_reset.isChecked()\r\n\r\n        # Destinations\r\n        cfg.use_local_output = self.chk_write_local.isChecked()\r\n        cfg.use_ftp_output = self.chk_upload_ftp.isChecked()\r\n\r\n        # FTP settings\r\n        try:\r\n            cfg.ftp_port = int(self.ftp_port_edit.text().strip() or \"21\")\r\n        except Exception:\r\n            cfg.ftp_port = 21\r\n        try:\r\n            cfg.ftp_timeout = int(self.ftp_timeout_edit.text().strip() or \"20\")\r\n        except Exception:\r\n            cfg.ftp_timeout = 20\r\n        cfg.ftp_host = self.ftp_host_edit.text().strip()\r\n        cfg.ftp_username = self.ftp_user_edit.text().strip()\r\n        cfg.ftp_password = self.ftp_pass_edit.text()\r\n        cfg.ftp_remote_dir = self.ftp_dir_edit.text().strip()\r\n        cfg.ftp_use_tls = self.ftp_tls_chk.isChecked()\r\n        cfg.ftp_passive = self.ftp_pasv_chk.isChecked()\r\n        cfg.ftp_check_on_start = self.ftp_check_chk.isChecked()\r\n        cfg.ftp_delete_local_after_upload = self.ftp_delete_chk.isChecked()\r\n        cfg.ftp_make_vrf_files = getattr(self, \"ftp_vrf_chk\", None).isChecked() if hasattr(self, \"ftp_vrf_chk\") else False\r\n\r\n        # Default name if needed\r\n        if not cfg.parser_name:\r\n            if cfg.output_format == \"db\" and cfg.db_path:\r\n                base = os.path.splitext(os.path.basename(cfg.db_path))[0] or \"Parser\"\r\n                cfg.parser_name = base\r\n            elif cfg.output_dir:\r\n                cfg.parser_name = f\"{os.path.basename(cfg.output_dir)}_{cfg.output_format}\"\r\n            else:\r\n                cfg.parser_name = f\"{src}_parser\"\r\n\r\n        # Guard: in FILE modes, require at least one destination\r\n        if fmt != \"db\" and not (cfg.use_local_output or cfg.use_ftp_output):\r\n            QMessageBox.warning(self, \"Output destination\", \"Choose at least one destination: local and/or FTP.\")\r\n            cfg.use_local_output = True\r\n\r\n        return cfg\r\n
+Subsystem: com.intellij.openapi.diff.impl.patch.CharsetEP
+<+>UTF-8
+===================================================================
+diff --git a/utils/Email_parser/email_parser_dialog.py b/utils/Email_parser/email_parser_dialog.py
+--- a/utils/Email_parser/email_parser_dialog.py	(revision 81baaac73151d69140280837a876ec3d46fae718)
++++ b/utils/Email_parser/email_parser_dialog.py	(date 1786356591612)
+@@ -8,7 +8,9 @@
+ from PyQt6.QtWidgets import (
+     QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel, QLineEdit, QPushButton,
+     QFileDialog, QListWidget, QListWidgetItem, QMessageBox, QCheckBox, QComboBox,
+-    QStackedWidget, QWidget, QDateTimeEdit, QGroupBox, QToolButton, QFrame, QScrollArea
++    QStackedWidget, QWidget, QDateTimeEdit, QGroupBox, QToolButton, QFrame, QScrollArea,
++    QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QSplitter,
++    QSizePolicy, QApplication,
+ )
+ 
+ from utils.Email_parser.email_parser_core import (
+@@ -419,6 +421,16 @@
+         out_form.addRow("Filename pattern:", self.pattern_edit)
+         out_form.addRow("Missing value:", self.missing_combo)
+         out_form.addRow(pattern_help)
++
++        # Live filename preview
++        self.filename_preview_lbl = QLabel("")
++        self.filename_preview_lbl.setWordWrap(True)
++        self.filename_preview_lbl.setStyleSheet(
++            "font-family: Consolas, monospace; color: #0066cc; padding: 3px 6px;"
++            "background: #f0f4ff; border: 1px solid #c0d0e8; border-radius: 3px;"
++        )
++        out_form.addRow("Output preview:", self.filename_preview_lbl)
++
+         out_form.addRow(self.grp_time)
+         out_form.addRow("", self.auto_run_check)
+ 
+@@ -514,6 +526,17 @@
+         self._on_source_changed(self.source_combo.currentText())
+         self._refresh_visibility()
+ 
++        # Filename preview — live update
++        self.pattern_edit.textChanged.connect(self._update_filename_preview)
++        self.gran_combo.currentTextChanged.connect(self._update_filename_preview)
++        self.format_combo.currentTextChanged.connect(self._update_filename_preview)
++        self.source_combo.currentTextChanged.connect(self._update_filename_preview)
++        self._update_filename_preview()
++
++        # CSV page: load saved state after dialog is fully constructed
++        from PyQt6.QtCore import QTimer as _QTimer
++        _QTimer.singleShot(0, self._csv_deferred_init)
++
+     # ──────────────────────────────────────
+     # Per-source pages
+     # ──────────────────────────────────────
+@@ -602,94 +625,364 @@
+         return w
+ 
+     def _build_page_csv(self) -> QWidget:
++        """
++        IDP CSV Source page — self-contained inline editor.
++
++        Layout:
++          ┌─ Source settings ────────────────────────────────┐
++          │  Folder, IDP config, Header map path, Timestamp │
++          └──────────────────────────────────────────────────┘
++          [Scan] [Auto Names] [All] [None]   [Save Map As…]
++          ┌─ QSplitter (takes remaining height) ─────────────
++          │  ┌─ Header Mapping Table ─────────────────────── │
++          │  │  Original Name | Short Name | Include         │
++          │  └───────────────────────────────────────────────┘
++          │  ┌─ Data Preview ─────────────────────────────── │
++          │  │  [file ▾] [Preview 10 rows]  (mapped names)  │
++          │  │  timestamp | ws_38_av | ws_38_mx | …         │
++          │  └───────────────────────────────────────────────┘
++          └──────────────────────────────────────────────────┘
++        """
++        from PyQt6.QtCore import Qt as _Qt
++        from PyQt6.QtWidgets import QSplitter as _QSplitter
++
++        # Mapper instance lives on the dialog so all CSV methods share it
++        from utils.Email_parser.idp_header_mapper import IDPHeaderMapper
++        self._csv_mapper = IDPHeaderMapper()
++
+         w = QWidget()
+-        outer = QVBoxLayout(w)
++        root = QVBoxLayout(w)
++        root.setSpacing(6)
++        root.setContentsMargins(4, 4, 4, 4)
+ 
+-        scroll = QScrollArea()
+-        scroll.setWidgetResizable(True)
+-        scroll.setFrameShape(QFrame.Shape.NoFrame)
+-        inner = QWidget()
+-        scroll.setWidget(inner)
+-        v = QVBoxLayout(inner)
+-        v.setSpacing(8)
+-        outer.addWidget(scroll)
++        # ── Source settings group ───────────────────────────────────────
++        grp_src = QGroupBox("IDP CSV Source")
++        src_form = QFormLayout(grp_src)
++        src_form.setLabelAlignment(_Qt.AlignmentFlag.AlignRight)
+ 
+-        # Folder + optional config JSON
+-        frm_folder = QFormLayout()
++        # Folder
+         self.csv_folder_edit = QLineEdit(getattr(self._initial, "csv_source_folder", ""))
+-        btn_csv_folder = QPushButton("Browse…")
+-        btn_csv_folder.clicked.connect(self._pick_csv_folder)
+-        csv_folder_row = QHBoxLayout()
+-        csv_folder_row.addWidget(self.csv_folder_edit, 1)
+-        csv_folder_row.addWidget(btn_csv_folder)
+-        frm_folder.addRow("CSV source folder:", csv_folder_row)
++        btn_folder = QPushButton("Browse…")
++        btn_folder.clicked.connect(self._pick_csv_folder)
++        r = QHBoxLayout(); r.addWidget(self.csv_folder_edit, 1); r.addWidget(btn_folder)
++        src_form.addRow("Source folder:", r)
+ 
+-        self.csv_config_edit = QLineEdit(getattr(self._initial, "csv_source_config", ""))
+-        btn_csv_cfg = QPushButton("Browse…")
+-        btn_csv_cfg.clicked.connect(self._pick_csv_config)
+-        csv_cfg_row = QHBoxLayout()
+-        csv_cfg_row.addWidget(self.csv_config_edit, 1)
+-        csv_cfg_row.addWidget(btn_csv_cfg)
+-        frm_folder.addRow("Per-pattern config JSON (optional):", csv_cfg_row)
+-        v.addLayout(frm_folder)
++        # IDP config
++        self.idp_config_edit = QLineEdit(getattr(self._initial, "idp_config_path", ""))
++        btn_idp = QPushButton("Browse…")
++        btn_idp.clicked.connect(self._pick_idp_config)
++        r2 = QHBoxLayout(); r2.addWidget(self.idp_config_edit, 1); r2.addWidget(btn_idp)
++        src_form.addRow("IDP config (optional):", r2)
+ 
+-        # #D header defaults group
+-        grp_hdr = QGroupBox("#D Header Defaults")
+-        hdr_form = QFormLayout(grp_hdr)
+-        self.csv_xyz_edit = QLineEdit(getattr(self._initial, "csv_xyz", ""))
+-        self.csv_tag_edit = QLineEdit(getattr(self._initial, "csv_tag", ""))
+-        self.csv_k1_edit = QLineEdit(getattr(self._initial, "csv_k1", "K1"))
+-        self.csv_m2_edit = QLineEdit(getattr(self._initial, "csv_m2", "MW"))
+-        self.csv_batlbl_edit = QLineEdit(getattr(self._initial, "csv_battery_label", "Battery"))
+-        self.csv_batval_edit = QLineEdit(getattr(self._initial, "csv_battery_value", "12.0"))
+-        hdr_form.addRow("XYZ:", self.csv_xyz_edit)
+-        hdr_form.addRow("TAG (device ID):", self.csv_tag_edit)
+-        hdr_form.addRow("K1:", self.csv_k1_edit)
+-        hdr_form.addRow("M2:", self.csv_m2_edit)
+-        hdr_form.addRow("Battery label:", self.csv_batlbl_edit)
+-        hdr_form.addRow("Battery value:", self.csv_batval_edit)
+-        v.addWidget(grp_hdr)
++        # Header map path (load / save inline)
++        self.idp_header_map_edit = QLineEdit(getattr(self._initial, "idp_header_map_path", ""))
++        btn_map_load = QPushButton("Load…")
++        btn_map_load.setToolTip("Load a saved header-mapping JSON")
++        btn_map_load.clicked.connect(self._csv_load_map_file)
++        btn_map_save = QPushButton("Save…")
++        btn_map_save.setToolTip("Save the current mapping to JSON")
++        btn_map_save.clicked.connect(self._csv_save_map_file)
++        r3 = QHBoxLayout()
++        r3.addWidget(self.idp_header_map_edit, 1)
++        r3.addWidget(btn_map_load)
++        r3.addWidget(btn_map_save)
++        src_form.addRow("Header map JSON:", r3)
+ 
+-        # Timestamp group
+-        grp_ts = QGroupBox("Timestamp")
+-        ts_form = QFormLayout(grp_ts)
++        # Timestamp column + format on one row
+         self.csv_ts_col_edit = QLineEdit(getattr(self._initial, "csv_timestamp_col", "timestamp"))
++        self.csv_ts_col_edit.setMaximumWidth(180)
+         self.csv_ts_fmt_combo = QComboBox()
+-        self.csv_ts_fmt_combo.addItems(["auto", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S",
+-                                        "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M",
+-                                        "%Y-%m-%d %H:%M", "%Y%m%d%H%M%S"])
++        self.csv_ts_fmt_combo.addItems([
++            "auto", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S",
++            "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M",
++            "%Y-%m-%d %H:%M", "%Y%m%d%H%M%S",
++        ])
+         self.csv_ts_fmt_combo.setEditable(True)
+         self.csv_ts_fmt_combo.setCurrentText(getattr(self._initial, "csv_timestamp_format", "auto"))
+-        ts_form.addRow("Timestamp column:", self.csv_ts_col_edit)
+-        ts_form.addRow("Format (auto = try all):", self.csv_ts_fmt_combo)
+-        v.addWidget(grp_ts)
++        ts_row = QHBoxLayout()
++        ts_row.addWidget(QLabel("Column:"))
++        ts_row.addWidget(self.csv_ts_col_edit)
++        ts_row.addSpacing(12)
++        ts_row.addWidget(QLabel("Format:"))
++        ts_row.addWidget(self.csv_ts_fmt_combo, 1)
++        src_form.addRow("Timestamp:", ts_row)
+ 
+-        # Column handling group
+-        grp_cols = QGroupBox("Column Handling")
+-        cols_form = QFormLayout(grp_cols)
+-        self.csv_skip_cols_edit = QLineEdit(getattr(self._initial, "csv_skip_cols", ""))
+-        self.csv_skip_cols_edit.setPlaceholderText("Comma-separated column names to exclude")
+-        self.csv_skip_nan_chk = QCheckBox("Skip rows/cells where value is NaN / empty")
++        # Skip NaN + status on same row
++        self.csv_skip_nan_chk = QCheckBox("Skip NaN / empty values")
+         self.csv_skip_nan_chk.setChecked(getattr(self._initial, "csv_skip_nan", True))
+-        self.csv_seq_edit = QLineEdit(str(getattr(self._initial, "csv_seq_start", 1)))
+-        self.csv_seq_edit.setPlaceholderText("Starting sequence number (integer)")
+-        cols_form.addRow("Skip columns:", self.csv_skip_cols_edit)
+-        cols_form.addRow(self.csv_skip_nan_chk)
+-        cols_form.addRow("Sequence start:", self.csv_seq_edit)
+-        v.addWidget(grp_cols)
++        self._csv_files_info = QLabel("No folder scanned")
++        self._csv_files_info.setStyleSheet("color: gray; font-style: italic;")
++        opt_row = QHBoxLayout()
++        opt_row.addWidget(self.csv_skip_nan_chk)
++        opt_row.addSpacing(20)
++        opt_row.addWidget(self._csv_files_info, 1)
++        src_form.addRow("Options:", opt_row)
++
++        root.addWidget(grp_src)
++
++        # ── Message metadata group ──────────────────────────────────────
++        grp_meta = QGroupBox("Message Metadata  (#D,seq,##, XYZ , Tag , K1,K1, M2,M2, timestamp, …)")
++        grp_meta.setToolTip(
++            "Values embedded in every exported #D line.\n"
++            "XYZ / Tag identify the station (e.g. SS2 / FLS7).\n"
++            "K1 / M2 are the data-code labels (e.g. K1 / F7).\n"
++            "These match what a lookup table expects in the XYZ and TAG columns."
++        )
++        meta_form = QFormLayout(grp_meta)
++        meta_form.setLabelAlignment(_Qt.AlignmentFlag.AlignRight)
++
++        # XYZ + Tag
++        self.csv_xyz_edit = QLineEdit(getattr(self._initial, "csv_xyz", ""))
++        self.csv_xyz_edit.setPlaceholderText("e.g. SS2")
++        self.csv_xyz_edit.setMaximumWidth(110)
++        self.csv_tag_edit = QLineEdit(getattr(self._initial, "csv_tag", ""))
++        self.csv_tag_edit.setPlaceholderText("e.g. FLS7")
++        self.csv_tag_edit.setMaximumWidth(110)
++        xyz_row = QHBoxLayout()
++        xyz_row.addWidget(QLabel("XYZ:"))
++        xyz_row.addWidget(self.csv_xyz_edit)
++        xyz_row.addSpacing(16)
++        xyz_row.addWidget(QLabel("Tag:"))
++        xyz_row.addWidget(self.csv_tag_edit)
++        xyz_row.addStretch(1)
++        meta_form.addRow("Station IDs:", xyz_row)
++
++        # K1 + M2
++        self.csv_k1_edit = QLineEdit(getattr(self._initial, "csv_k1", "K1"))
++        self.csv_k1_edit.setPlaceholderText("K1")
++        self.csv_k1_edit.setMaximumWidth(80)
++        self.csv_m2_edit = QLineEdit(getattr(self._initial, "csv_m2", "MW"))
++        self.csv_m2_edit.setPlaceholderText("e.g. F7, MW")
++        self.csv_m2_edit.setMaximumWidth(80)
++        k1m2_row = QHBoxLayout()
++        k1m2_row.addWidget(QLabel("K1:"))
++        k1m2_row.addWidget(self.csv_k1_edit)
++        k1m2_row.addSpacing(16)
++        k1m2_row.addWidget(QLabel("M2:"))
++        k1m2_row.addWidget(self.csv_m2_edit)
++        k1m2_row.addStretch(1)
++        meta_form.addRow("Data codes:", k1m2_row)
++
++        # Battery label + value
++        self.csv_bat_lbl_edit = QLineEdit(getattr(self._initial, "csv_battery_label", "Battery"))
++        self.csv_bat_lbl_edit.setPlaceholderText("Battery")
++        self.csv_bat_lbl_edit.setMaximumWidth(110)
++        self.csv_bat_val_edit = QLineEdit(getattr(self._initial, "csv_battery_value", "12.0"))
++        self.csv_bat_val_edit.setPlaceholderText("12.0")
++        self.csv_bat_val_edit.setMaximumWidth(80)
++        bat_row = QHBoxLayout()
++        bat_row.addWidget(QLabel("Label:"))
++        bat_row.addWidget(self.csv_bat_lbl_edit)
++        bat_row.addSpacing(16)
++        bat_row.addWidget(QLabel("Value:"))
++        bat_row.addWidget(self.csv_bat_val_edit)
++        bat_row.addStretch(1)
++        meta_form.addRow("Battery:", bat_row)
++
++        root.addWidget(grp_meta)
++
++        # ── Header-editor toolbar ───────────────────────────────────────
++        tbar = QHBoxLayout()
++        tbar.setSpacing(6)
++
++        btn_scan = QPushButton("Scan Folder")
++        btn_scan.setToolTip(
++            "List all CSVs and read column headers from the first few files.\n"
++            "Fast even with thousands of files."
++        )
++        btn_scan.clicked.connect(self._csv_scan_folder)
++        tbar.addWidget(btn_scan)
++
++        btn_auto = QPushButton("Auto-generate Names")
++        btn_auto.setToolTip("Re-run the IDP abbreviation rules over all headers")
++        btn_auto.clicked.connect(self._csv_autogen_names)
++        tbar.addWidget(btn_auto)
++
++        btn_all = QPushButton("Select All")
++        btn_all.clicked.connect(lambda: self._csv_set_all_include(True))
++        tbar.addWidget(btn_all)
++
++        btn_none = QPushButton("Deselect All")
++        btn_none.clicked.connect(lambda: self._csv_set_all_include(False))
++        tbar.addWidget(btn_none)
++
++        tbar.addStretch(1)
++
++        self._csv_idp_meta_lbl = QLabel("")
++        self._csv_idp_meta_lbl.setStyleSheet("color: #888; font-style: italic;")
++        tbar.addWidget(self._csv_idp_meta_lbl)
++
++        root.addLayout(tbar)
++
++        # ── Splitter: mapping table (top) + preview (bottom) ───────────
++        splitter = _QSplitter(_Qt.Orientation.Vertical)
++        splitter.setChildrenCollapsible(False)
++
++        # -- Header mapping table --
++        self._csv_map_table = QTableWidget(0, 3)
++        self._csv_map_table.setHorizontalHeaderLabels(
++            ["Original Column Name", "Short Name  (editable)", "Include"]
++        )
++        self._csv_map_table.horizontalHeader().setSectionResizeMode(
++            0, QHeaderView.ResizeMode.Stretch
++        )
++        self._csv_map_table.horizontalHeader().setSectionResizeMode(
++            1, QHeaderView.ResizeMode.Stretch
++        )
++        self._csv_map_table.horizontalHeader().setSectionResizeMode(
++            2, QHeaderView.ResizeMode.ResizeToContents
++        )
++        self._csv_map_table.setSelectionBehavior(
++            QAbstractItemView.SelectionBehavior.SelectRows
++        )
++        self._csv_map_table.setAlternatingRowColors(True)
++        self._csv_map_table.verticalHeader().setDefaultSectionSize(22)
++        splitter.addWidget(self._csv_map_table)
++
++        # -- Preview panel --
++        prev_w = QWidget()
++        prev_layout = QVBoxLayout(prev_w)
++        prev_layout.setContentsMargins(0, 4, 0, 0)
++        prev_layout.setSpacing(4)
+ 
+-        note = QLabel(
+-            "Each CSV row becomes one #D message. All columns except the timestamp column "
+-            "are appended as key=value pairs after the Battery field.\n"
+-            "A per-pattern config JSON lets you override header defaults per filename pattern "
+-            "(fnmatch style, e.g. 'Alpha_*.csv')."
++        prev_tbar = QHBoxLayout()
++        prev_tbar.addWidget(QLabel("Preview file:"))
++        self._csv_preview_combo = QComboBox()
++        self._csv_preview_combo.setMinimumWidth(260)
++        prev_tbar.addWidget(self._csv_preview_combo, 1)
++        btn_prev = QPushButton("Preview 10 rows")
++        btn_prev.clicked.connect(self._csv_do_preview)
++        prev_tbar.addWidget(btn_prev)
++        self._csv_preview_info = QLabel("")
++        self._csv_preview_info.setStyleSheet("color: gray; font-style: italic;")
++        prev_tbar.addWidget(self._csv_preview_info)
++        prev_layout.addLayout(prev_tbar)
++
++        self._csv_preview_table = QTableWidget(0, 0)
++        self._csv_preview_table.horizontalHeader().setSectionResizeMode(
++            QHeaderView.ResizeMode.ResizeToContents
+         )
+-        note.setWordWrap(True)
+-        note.setStyleSheet("color: gray; font-style: italic;")
+-        v.addWidget(note)
+-        v.addStretch(1)
++        self._csv_preview_table.setAlternatingRowColors(True)
++        self._csv_preview_table.setEditTriggers(
++            QAbstractItemView.EditTrigger.NoEditTriggers
++        )
++        self._csv_preview_table.verticalHeader().setDefaultSectionSize(20)
++        prev_layout.addWidget(self._csv_preview_table, 1)
++
++        splitter.addWidget(prev_w)
++        splitter.setSizes([320, 200])
++        root.addWidget(splitter, 1)
++
+         return w
+ 
++    # ──────────────────────────────────────
++    # CSV deferred init (runs after dialog shown)
++    # ──────────────────────────────────────
++    def _csv_deferred_init(self):
++        """
++        Load the saved header mapping + do a quick folder scan.
++        Called via QTimer.singleShot(0) so the dialog is fully visible first.
++        """
++        if not hasattr(self, "_csv_mapper"):
++            return
++        changed = False
++
++        existing_map = getattr(self._initial, "idp_header_map_path", "")
++        if existing_map and os.path.isfile(existing_map):
++            if self._csv_mapper.load_mapping(existing_map):
++                changed = True
++            ts_col = (
++                getattr(self._initial, "csv_timestamp_col", "timestamp") or "timestamp"
++            )
++            self._csv_mapper.timestamp_col = ts_col
++
++        idp_path = getattr(self._initial, "idp_config_path", "")
++        if idp_path and os.path.isfile(idp_path):
++            self._csv_mapper.load_idp_config(idp_path)
++            self._csv_update_idp_meta_label()
++
++        folder = getattr(self._initial, "csv_source_folder", "")
++        ts_col = (
++            getattr(self._initial, "csv_timestamp_col", "timestamp") or "timestamp"
++        )
++        if folder and os.path.isdir(folder):
++            self._csv_mapper.scan_csv_folder(folder, ts_col, max_sample_files=3)
++            self._csv_mapper.build_mapping(existing=self._csv_mapper.mappings)
++            self._csv_update_files_info()
++            self._csv_update_preview_combo()
++            changed = True
++
++        if changed:
++            self._csv_populate_map_table()
++
++    # ──────────────────────────────────────
++    # Filename preview
++    # ──────────────────────────────────────
++    def _update_filename_preview(self):
++        """Resolve example filename tokens and update the preview label."""
++        import re as _re
++        from datetime import datetime as _dt
++
++        pattern = self.pattern_edit.text().strip() or "(payload_date_time)"
++        fmt = (self.format_combo.currentText() or "db").lower()
++        gran = (self.gran_combo.currentText() or "day").lower()
++        src = self.source_combo.currentText()
++
++        if fmt == "db":
++            self.filename_preview_lbl.setText("Single database file (.db) — no filename pattern used")
++            return
++
++        now = _dt.utcnow()
++
++        # Representative token values
++        tokens = {
++            "payload_date_time":        now.strftime("%Y-%m-%d_%H-%M-%S"),
++            "payload_datetime":         now.strftime("%y%m%d%H%M%S"),
++            "date":                     now.strftime("%Y-%m-%d"),
++            "time":                     now.strftime("%H%M%S"),
++            "datetime":                 now.strftime("%Y%m%d_%H%M%S"),
++            "sender":                   "GR_FLS_001",
++            "folder":                   "INBOX",
++            "csv_file":                 "data_10min",
++            "received_last10min":       now.strftime("%y%m%d%H%M00"),
++            "use_nearest_10_min":       now.strftime("%y%m%d%H%M00"),
++            "transmit_time":            now.strftime("%y%m%d%H%M%S"),
++            "transmit_ts12":            now.strftime("%y%m%d%H%M%S"),
++            "transmit_iso":             now.strftime("%Y-%m-%dT%H:%M:%SZ"),
++            "transit_time":             now.strftime("%y%m%d%H%M%S"),
++            "tag":                      "L3",
++            "TAG":                      "L3",
++            "log_no":                   "1234",
++            "c_s":                      "S1",
++            "C_S":                      "S1",
++        }
++
++        resolved = pattern
++        for token, value in tokens.items():
++            resolved = _re.sub(
++                _re.escape(f"({token})"), value, resolved, flags=_re.IGNORECASE
++            )
++
++        ext = f".{fmt}"
++
++        # Granularity note
++        gran_note = {
++            "email": "one file per data point",
++            "day":   "one file per day",
++            "week":  "one file per week",
++            "month": "one file per month",
++        }.get(gran, gran)
++
++        # For CSV source, suggest a better default if pattern is still the default
++        if src == "CSV Source" and "(payload_date_time)" in pattern.lower():
++            suggestion = f"  ·  Tip for CSV: try  (csv_file)_(date)"
++        else:
++            suggestion = ""
++
++        self.filename_preview_lbl.setText(
++            f"{resolved}{ext}    [{gran_note}]{suggestion}"
++        )
++
+     # ──────────────────────────────────────
+     # UI helpers
+     # ──────────────────────────────────────
+@@ -828,6 +1121,249 @@
+         if path:
+             self.csv_config_edit.setText(path)
+ 
++    def _pick_idp_config(self):
++        base = self._default_db_dir or os.getcwd()
++        path, _ = QFileDialog.getOpenFileName(
++            self, "Choose IDP instrument config JSON", base,
++            "IDP Config (config-*.json);;JSON (*.json);;All files (*)"
++        )
++        if path:
++            self.idp_config_edit.setText(path)
++            if hasattr(self, "_csv_mapper"):
++                self._csv_mapper.load_idp_config(path)
++                self._csv_update_idp_meta_label()
++
++    # ── CSV inline helper methods ────────────────────────────────────────
++
++    def _csv_load_map_file(self):
++        """Load a saved header-mapping JSON and populate the inline table."""
++        base = (
++            os.path.dirname(self.idp_header_map_edit.text().strip())
++            or self._default_db_dir
++            or os.getcwd()
++        )
++        path, _ = QFileDialog.getOpenFileName(
++            self, "Load header-mapping JSON", base, "JSON (*.json)"
++        )
++        if not path:
++            return
++        if not hasattr(self, "_csv_mapper"):
++            return
++        if self._csv_mapper.load_mapping(path):
++            self.idp_header_map_edit.setText(path)
++            # If a source folder is now known, re-scan for any new headers
++            folder = self.csv_folder_edit.text().strip()
++            ts_col = self.csv_ts_col_edit.text().strip() or "timestamp"
++            if folder and os.path.isdir(folder):
++                self._csv_mapper.scan_csv_folder(folder, ts_col)
++                self._csv_mapper.build_mapping(existing=self._csv_mapper.mappings)
++                self._csv_update_files_info()
++                self._csv_update_preview_combo()
++            self._csv_populate_map_table()
++        else:
++            QMessageBox.critical(self, "Load failed", f"Could not read:\n{path}")
++
++    def _csv_save_map_file(self):
++        """Save the current inline table mapping to JSON (prompts if path not set)."""
++        if not hasattr(self, "_csv_mapper"):
++            return
++        self._csv_collect_map_from_table()
++        current = self.idp_header_map_edit.text().strip()
++        if current:
++            if self._csv_mapper.save_mapping(current):
++                self._csv_preview_info.setText(f"Saved to {os.path.basename(current)}")
++                return
++        # Ask for path
++        base = self.csv_folder_edit.text().strip() or self._default_db_dir or os.getcwd()
++        path, _ = QFileDialog.getSaveFileName(
++            self, "Save header mapping", os.path.join(base, "header_mapping.json"),
++            "JSON (*.json)"
++        )
++        if path:
++            self._csv_mapper.save_mapping(path)
++            self.idp_header_map_edit.setText(path)
++            self._csv_preview_info.setText(f"Saved to {os.path.basename(path)}")
++
++    def _csv_scan_folder(self):
++        """List all CSVs and read headers from a small sample — fast even at scale."""
++        if not hasattr(self, "_csv_mapper"):
++            return
++        folder = self.csv_folder_edit.text().strip()
++        ts_col = self.csv_ts_col_edit.text().strip() or "timestamp"
++        if not folder:
++            QMessageBox.information(self, "Scan", "Set a source folder first.")
++            return
++        if not os.path.isdir(folder):
++            QMessageBox.warning(self, "Scan", f"Folder not found:\n{folder}")
++            return
++        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
++        try:
++            self._csv_mapper.scan_csv_folder(folder, ts_col, max_sample_files=3)
++        finally:
++            QApplication.restoreOverrideCursor()
++        # Load IDP config if set
++        idp = self.idp_config_edit.text().strip()
++        if idp and os.path.isfile(idp):
++            self._csv_mapper.load_idp_config(idp)
++            self._csv_update_idp_meta_label()
++        self._csv_mapper.build_mapping(existing=self._csv_mapper.mappings)
++        self._csv_populate_map_table()
++        self._csv_update_files_info()
++        self._csv_update_preview_combo()
++
++    def _csv_autogen_names(self):
++        """Re-run abbreviation rules over all headers, overwriting existing short names."""
++        if not hasattr(self, "_csv_mapper"):
++            return
++        self._csv_mapper.build_mapping(overwrite=True)
++        self._csv_populate_map_table()
++
++    def _csv_populate_map_table(self):
++        """Fill the inline mapping table from self._csv_mapper."""
++        t = self._csv_map_table
++        headers = self._csv_mapper.all_headers or sorted(self._csv_mapper.mappings.keys())
++        t.setRowCount(len(headers))
++        for row, orig in enumerate(headers):
++            short = self._csv_mapper.mappings.get(orig, orig)
++            included = orig not in self._csv_mapper.disabled
++
++            orig_item = QTableWidgetItem(orig)
++            orig_item.setFlags(orig_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
++            t.setItem(row, 0, orig_item)
++
++            short_item = QTableWidgetItem(short)
++            t.setItem(row, 1, short_item)
++
++            chk = QTableWidgetItem()
++            chk.setCheckState(
++                Qt.CheckState.Checked if included else Qt.CheckState.Unchecked
++            )
++            chk.setFlags(
++                Qt.ItemFlag.ItemIsEnabled
++                | Qt.ItemFlag.ItemIsUserCheckable
++                | Qt.ItemFlag.ItemIsSelectable
++            )
++            t.setItem(row, 2, chk)
++
++    def _csv_collect_map_from_table(self):
++        """Read the current inline table back into self._csv_mapper."""
++        if not hasattr(self, "_csv_mapper"):
++            return
++        self._csv_mapper.mappings = {}
++        self._csv_mapper.disabled = []
++        t = self._csv_map_table
++        for row in range(t.rowCount()):
++            orig_item = t.item(row, 0)
++            short_item = t.item(row, 1)
++            chk_item = t.item(row, 2)
++            if not orig_item:
++                continue
++            orig = orig_item.text()
++            short = (short_item.text().strip() if short_item else "") or orig
++            included = (
++                chk_item.checkState() == Qt.CheckState.Checked if chk_item else True
++            )
++            self._csv_mapper.mappings[orig] = short
++            if not included:
++                self._csv_mapper.disabled.append(orig)
++
++    def _csv_set_all_include(self, checked: bool):
++        t = self._csv_map_table
++        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
++        for row in range(t.rowCount()):
++            chk = t.item(row, 2)
++            if chk:
++                chk.setCheckState(state)
++
++    def _csv_do_preview(self):
++        """Load first 10 rows of the selected file and show with mapped column names."""
++        if not hasattr(self, "_csv_mapper"):
++            return
++        folder = self.csv_folder_edit.text().strip()
++        fname = self._csv_preview_combo.currentText()
++        if not folder or not fname:
++            QMessageBox.information(self, "Preview", "Select a source folder and file first.")
++            return
++        # Sync mapper from table before applying to preview
++        self._csv_collect_map_from_table()
++        ts_col = self.csv_ts_col_edit.text().strip() or "timestamp"
++        self._csv_mapper.timestamp_col = ts_col
++
++        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
++        try:
++            headers, rows = self._csv_mapper.read_preview_rows(folder, fname, n_rows=10)
++        finally:
++            QApplication.restoreOverrideCursor()
++
++        if not rows:
++            QMessageBox.information(self, "Preview", "No data rows found in file.")
++            return
++
++        # Build display columns: timestamp first, then mapped/enabled columns
++        display: list[tuple[str, str]] = []  # (original_key, display_label)
++        for h in headers:
++            if not h:
++                continue
++            if h == ts_col:
++                display.insert(0, (h, ts_col))
++                continue
++            if h in self._csv_mapper.disabled:
++                continue
++            mapped = self._csv_mapper.mappings.get(h, h)
++            display.append((h, mapped))
++
++        pt = self._csv_preview_table
++        pt.setRowCount(len(rows))
++        pt.setColumnCount(len(display))
++        pt.setHorizontalHeaderLabels([label for _, label in display])
++
++        for r, row in enumerate(rows):
++            for c, (orig, _) in enumerate(display):
++                val = row.get(orig, "")
++                item = QTableWidgetItem(str(val))
++                pt.setItem(r, c, item)
++
++        pt.resizeColumnsToContents()
++        self._csv_preview_info.setText(
++            f"{fname}  ·  {len(rows)} rows  ·  {len(display)} columns (mapped)"
++        )
++
++    def _csv_update_files_info(self):
++        n_total = getattr(self._csv_mapper, "total_file_count", 0)
++        n_sampled = len(self._csv_mapper.file_info)
++        n_headers = len(self._csv_mapper.all_headers)
++        self._csv_files_info.setText(
++            f"{n_total} CSV file(s) found  ·  {n_headers} unique columns "
++            f"(from {n_sampled} sample file(s))"
++        )
++
++    def _csv_update_preview_combo(self):
++        self._csv_preview_combo.clear()
++        for fname in sorted(self._csv_mapper.file_info.keys()):
++            self._csv_preview_combo.addItem(fname)
++        # Also add remaining files from folder for preview (header-only needed)
++        folder = self.csv_folder_edit.text().strip()
++        if folder and os.path.isdir(folder):
++            known = set(self._csv_mapper.file_info.keys())
++            for fname in sorted(os.listdir(folder)):
++                if fname.lower().endswith(".csv") and fname not in known:
++                    self._csv_preview_combo.addItem(fname)
++
++    def _csv_update_idp_meta_label(self):
++        if not hasattr(self, "_csv_mapper"):
++            return
++        meta = self._csv_mapper.get_idp_metadata()
++        parts = []
++        if meta.get("project_name"):
++            parts.append(meta["project_name"])
++        if meta.get("buoy_type"):
++            parts.append(meta["buoy_type"])
++        if meta.get("granularity"):
++            parts.append(meta["granularity"])
++        if meta.get("instruments"):
++            parts.append(meta["instruments"])
++        self._csv_idp_meta_lbl.setText("  ".join(parts))
++
+     # ──────────────────────────────────────
+     # FTP test
+     # ──────────────────────────────────────
+@@ -932,23 +1468,31 @@
+         # BDC Backup settings
+         cfg.bdc_backup_folder = getattr(self, "bdc_folder_edit", QLineEdit()).text().strip()
+ 
+-        # CSV Source settings
++        # CSV Source settings — sync inline table → mapper before reading
++        if hasattr(self, "_csv_collect_map_from_table"):
++            self._csv_collect_map_from_table()
++        # Auto-save mapping to disk so UI edits survive between dialog sessions
++        _map_edit = getattr(self, "idp_header_map_edit", None)
++        if _map_edit is not None:
++            _map_save_path = _map_edit.text().strip()
++            if _map_save_path and hasattr(self, "_csv_mapper") and self._csv_mapper.mappings:
++                self._csv_mapper.save_mapping(_map_save_path)
+         cfg.csv_source_folder = getattr(self, "csv_folder_edit", QLineEdit()).text().strip()
+-        cfg.csv_source_config = getattr(self, "csv_config_edit", QLineEdit()).text().strip()
++        cfg.csv_source_config = ""   # replaced by idp_header_map_path
+         cfg.csv_xyz = getattr(self, "csv_xyz_edit", QLineEdit()).text().strip()
+         cfg.csv_tag = getattr(self, "csv_tag_edit", QLineEdit()).text().strip()
+         cfg.csv_k1 = getattr(self, "csv_k1_edit", QLineEdit("K1")).text().strip() or "K1"
+         cfg.csv_m2 = getattr(self, "csv_m2_edit", QLineEdit("MW")).text().strip() or "MW"
+-        cfg.csv_battery_label = getattr(self, "csv_batlbl_edit", QLineEdit("Battery")).text().strip() or "Battery"
+-        cfg.csv_battery_value = getattr(self, "csv_batval_edit", QLineEdit("12.0")).text().strip() or "12.0"
++        cfg.csv_battery_label = getattr(self, "csv_bat_lbl_edit", QLineEdit("Battery")).text().strip() or "Battery"
++        cfg.csv_battery_value = getattr(self, "csv_bat_val_edit", QLineEdit("12.0")).text().strip() or "12.0"
+         cfg.csv_timestamp_col = getattr(self, "csv_ts_col_edit", QLineEdit("timestamp")).text().strip() or "timestamp"
+         cfg.csv_timestamp_format = getattr(self, "csv_ts_fmt_combo", QComboBox()).currentText().strip() or "auto"
+-        cfg.csv_skip_cols = getattr(self, "csv_skip_cols_edit", QLineEdit()).text().strip()
++        cfg.csv_skip_cols = ""   # exclusions handled by mapper disabled list
+         cfg.csv_skip_nan = getattr(self, "csv_skip_nan_chk", QCheckBox()).isChecked() if hasattr(self, "csv_skip_nan_chk") else True
+-        try:
+-            cfg.csv_seq_start = int(getattr(self, "csv_seq_edit", QLineEdit("1")).text().strip() or "1")
+-        except Exception:
+-            cfg.csv_seq_start = 1
++        cfg.csv_seq_start = 1
++        cfg.csv_file_aliases = ""
++        cfg.idp_config_path = getattr(self, "idp_config_edit", QLineEdit()).text().strip()
++        cfg.idp_header_map_path = getattr(self, "idp_header_map_edit", QLineEdit()).text().strip()
+ 
+         # Range/checkpoint → core config
+         cfg.manual_from = self.dt_from.text().strip() if self.chk_from.isChecked() else ""
+@@ -996,3 +1540,5 @@
+             cfg.use_local_output = True
+ 
+         return cfg
++
++
