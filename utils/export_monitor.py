@@ -381,6 +381,11 @@ class ExportMonitorPage(QWidget):
         self.btn_interval.setToolTip("Set how often the selected export type should arrive (used for availability).")
         self.btn_interval.clicked.connect(self._edit_interval)
         top.addWidget(self.btn_interval)
+        self.btn_daily = QPushButton("Daily availability…")
+        self.btn_daily.setToolTip("Daily availability chart for the selected export type (also: click its "
+                                  "Availability cell)")
+        self.btn_daily.clicked.connect(self._open_availability)
+        top.addWidget(self.btn_daily)
         self.btn_open = QPushButton("Open folder")
         self.btn_open.clicked.connect(self._open_folder)
         top.addWidget(self.btn_open)
@@ -409,6 +414,8 @@ class ExportMonitorPage(QWidget):
         hh.setStretchLastSection(True)
         self.table.itemSelectionChanged.connect(self._show_detail)
         self.table.cellDoubleClicked.connect(lambda r, c: self._edit_interval() if c == 7 else None)
+        self.table.cellClicked.connect(
+            lambda r, c: self._open_availability() if c == HEAD.index("Availability") else None)
         split.addWidget(self.table)
 
         bottom = QSplitter(Qt.Orientation.Horizontal)
@@ -635,6 +642,51 @@ class ExportMonitorPage(QWidget):
             except Exception:
                 pass
         self.refresh()
+
+    # -------------------------------------------------- daily availability chart
+    HISTORY_DAYS = 400            # the export log keeps 400 days
+
+    def _availability_series(self, parser: str, folder: str, ftype: str):
+        """(sorted data times, interval s, 'auto'|'set') of one export type over its whole kept history."""
+        srcs = [(n, c) for n, c in file_sources() if n == parser]
+        df, _f = load(srcs, pd.Timestamp.now() - pd.Timedelta(days=self.HISTORY_DAYS))
+        if df.empty:
+            return None, None, "auto"
+        g = df[(df["folder"] == folder) & (df["type"] == ftype)]
+        ts = np.sort(g["data_time"].dropna().to_numpy(dtype="datetime64[ns]"))
+        ov = project_context.interval_override_min(interval_key(parser, ftype))
+        if ov:
+            return ts, ov * 60.0, "set"
+        return ts, av.infer_interval_s(ts), "auto"
+
+    def _open_availability(self):
+        row = self._current_row()
+        if row is None or row["type"] == "—":
+            QMessageBox.information(self, "Daily availability", "Select an export type first.")
+            return
+        from utils.availability_view import AvailabilityViewDialog
+        parser, folder, ftype = row["parser"], row["folder"], row["type"]
+        cache = {}
+
+        def data():
+            cache["d"] = self._availability_series(parser, folder, ftype)
+            return cache["d"]
+
+        def now():
+            # file data times can run ahead of this PC's clock (files named in another time zone)
+            wall = pd.Timestamp.now()
+            ts = (cache.get("d") or (None,))[0]
+            return max(wall, pd.Timestamp(ts[-1])) if ts is not None and len(ts) else wall
+
+        leaf = " > ".join((folder or "").split(" > ")[-2:]) or parser   # parent + folder: B3 > L8 vs B4 > L8
+        try:
+            dlg = AvailabilityViewDialog(f"{leaf} · {ftype}", data, on_edit_interval=self._edit_interval,
+                                         parent=self, now=now, unit="file")
+            dlg.setWindowTitle(f"{parser} · {folder} · {ftype} — Daily availability")
+        except Exception as e:
+            QMessageBox.critical(self, "Daily availability", f"Could not open the chart:\n{e}")
+            return
+        dlg.exec()
 
     def _open_folder(self):
         row = self._current_row()

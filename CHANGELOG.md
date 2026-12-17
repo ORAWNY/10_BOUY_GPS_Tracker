@@ -79,6 +79,16 @@ gains a `seen` column (old state DBs are migrated automatically on first run).
   gets the old interval, so nothing changes until you edit it. The project file no longer stores the global value.
 - Test: `dev_tools/test_parser_schedule.py [<project file>]` (never runs a parser).
 
+### Added (2026-12-17) — Daily availability chart on the production pages
+- Production summary and each production group page (TXT exports): click an export type's
+  **Availability** cell, or select it and press **Daily availability…**, for the same daily chart as the
+  monitoring Summary (bars per day, 85 / 75 % lines, mean ± 1σ, 7 d … All, table, CSV, Expected
+  interval…). It reads that export type's whole kept history (export log: 400 days) and uses the same
+  expected interval as the table (set per type, else auto-detected); the chart counts files.
+- `AvailabilityViewDialog(unit=, now=callable)`: "one file every …", and "now" follows file data times
+  that run ahead of this PC's clock. Default CSV file name made file-safe.
+- Test: `dev_tools/test_export_availability.py <scratch> [<project file>]`.
+
 ### Added (2026-12-17) — Daily availability chart
 - Clicking a project's **Availability** cell on the Summary page opens a daily-availability chart
   (`utils/availability_view.py`): one bar per calendar day coloured green ≥ 85 % / amber ≥ 75 % / red, the

@@ -6,7 +6,8 @@ Today is a partial day: its expected count runs only up to now.
 """
 from __future__ import annotations
 
-from typing import Callable, Optional, Tuple
+import re
+from typing import Callable, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -32,12 +33,14 @@ RANGES = {"7 d": 7, "14 d": 14, "30 d": 30, "90 d": 90, "All": None}
 
 class AvailabilityViewDialog(QDialog):
     def __init__(self, table: str, get_data: DataFn, on_edit_interval: Optional[Callable[[], None]] = None,
-                 parent=None, now: Optional[pd.Timestamp] = None):
+                 parent=None, now: Union[None, pd.Timestamp, Callable[[], pd.Timestamp]] = None,
+                 unit: str = "reading"):
         super().__init__(parent)
         self.table_name = table
         self._get_data = get_data
         self._on_edit_interval = on_edit_interval
-        self._now = now                      # fixed "now" for tests; None = wall clock
+        self._now = now                      # None = wall clock; a timestamp (tests) or a callable
+        self._unit = unit                    # "reading" (database projects) or "file" (TXT exports)
         self.daily_df = pd.DataFrame()
         self.setWindowTitle(f"{table} — Daily availability")
         self.setMinimumSize(980, 600)
@@ -81,6 +84,8 @@ class AvailabilityViewDialog(QDialog):
 
     # ---------------- data ----------------
     def _now_ts(self) -> pd.Timestamp:
+        if callable(self._now):
+            return pd.Timestamp(self._now())
         if self._now is not None:
             return pd.Timestamp(self._now)
         return pd.Timestamp.now(tz=av._local_zone()).tz_localize(None)
@@ -159,7 +164,7 @@ class AvailabilityViewDialog(QDialog):
         self.ax.tick_params(colors=c["tick"], labelsize=9)
         self.ax.set_ylabel("Availability (%)", color=c["label"], fontsize=10, labelpad=8)
         self.ax.set_xlabel("Day (local)", color=c["label"], fontsize=10, labelpad=6)
-        self.ax.set_title(f"{self.table_name}: daily availability  (one reading every {av.fmt_interval(iv)}, "
+        self.ax.set_title(f"{self.table_name}: daily availability  (one {self._unit} every {av.fmt_interval(iv)}, "
                           f"{'set' if src == 'set' else 'auto'})", color=c["title"], fontsize=11,
                           fontweight="bold", pad=10)
         self.ax.xaxis_date()
@@ -207,7 +212,8 @@ class AvailabilityViewDialog(QDialog):
     def _export_report(self, path: Optional[str] = None):
         if not path:
             path, _ = QFileDialog.getSaveFileName(
-                self, "Export daily availability", f"{self.table_name}_daily_availability.csv", "CSV files (*.csv)")
+                self, "Export daily availability",
+                re.sub(r"[^\w.-]+", "_", self.table_name).strip("_") + "_daily_availability.csv", "CSV files (*.csv)")
         if not path:
             return
         d = self.daily_df
